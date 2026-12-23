@@ -1,0 +1,43 @@
+name: figma-make
+
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    env_file:
+      - ../server-py/.env
+    environment:
+      PORT: "7002"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      # 上传的设计稿 / 模板持久化
+      - uploads:/app/server-py/uploads
+      # 项目级长期记忆（memory_store: ~/.local/share/duyi-figma-make）
+      - memory:/root/.local/share/duyi-figma-make
+      # 运行检查工作目录（保留 node_modules 缓存，重启后首次构建更快）
+      - verify_tmp:/tmp/duyi-figma-make-verify
+    expose:
+      - "7002"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  uploads:
+  memory:
+  verify_tmp:

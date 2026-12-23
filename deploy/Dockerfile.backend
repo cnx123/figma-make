@@ -1,0 +1,50 @@
+# figma-make 后端镜像：FastAPI + LangGraph，内置 Node 22 / pnpm 供「运行检查」执行 vite build
+FROM node:22-bookworm-slim AS node-runtime
+
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+
+# 复用 node 官方镜像的 Node 运行时（验证节点需要 node / pnpm）
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && npm config set registry "${NPM_REGISTRY}" \
+ && npm install -g pnpm@10 --registry="${NPM_REGISTRY}" \
+ && pnpm config set registry "${NPM_REGISTRY}"
+
+WORKDIR /app/server-py
+
+# Python 依赖
+COPY server-py/requirements.txt ./requirements.txt
+RUN pip install -i "${PIP_INDEX_URL}" -r requirements.txt
+
+# 本地 MCP 服务（one-shot-ui，设计稿确定性解析）
+COPY server-py/mcp-server/package.json server-py/mcp-server/package-lock.json ./mcp-server/
+RUN cd mcp-server && npm ci --omit=dev --registry="${NPM_REGISTRY}"
+
+# 应用代码与 Sandpack 模板 / mock 数据
+COPY server-py/app ./app
+COPY server-py/templates ./templates
+COPY server-py/mock ./mock
+COPY server-py/scripts ./scripts
+
+# OCR 语言包（tessdata，.gitignore 中忽略，构建上下文里存在则带入）
+COPY server-py/eng.traineddata ./eng.traineddata
+COPY server-py/mcp-server/eng.traineddata ./mcp-server/eng.traineddata
+
+RUN mkdir -p uploads logs
+
+EXPOSE 7002
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7002/api/health', timeout=4)" || exit 1
+
+CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7002", "--proxy-headers", "--forwarded-allow-ips", "*"]

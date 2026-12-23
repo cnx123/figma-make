@@ -1,0 +1,14 @@
+# 构建上下文排除项（放在仓库根目录，供 deploy/docker-compose.yml 使用）
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+**/*.tsbuildinfo
+**/*.log
+.git
+.vscode
+frontend-vue/dist
+server-py/logs
+server-py/uploads
+*.rar
+*.zip
