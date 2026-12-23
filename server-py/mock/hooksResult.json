@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "/src/composables/useTodos.ts",
+      "content": "import { ref, onMounted } from 'vue';\nimport type { Todo } from '../types/Todo.ts';\nimport { getAllTodos } from '../services/todoService.ts';\n\nexport function useTodos() {\n  const data = ref<Todo[]>([]);\n  const loading = ref(true);\n  const error = ref<string | null>(null);\n\n  const refresh = async () => {\n    try {\n      loading.value = true;\n      error.value = null;\n      await new Promise(resolve => setTimeout(resolve, 200));\n      data.value = getAllTodos() ?? [];\n    } catch (err) {\n      error.value = '加载待办列表失败';\n    } finally {\n      loading.value = false;\n    }\n  };\n\n  const toggle = (id: string) => {\n    const item = data.value.find(t => t.id === id);\n    if (item) item.done = !item.done;\n  };\n\n  onMounted(refresh);\n\n  return { data, loading, error, refresh, toggle };\n}\n",
+      "description": "待办 composable"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+[
+  {
+    "path": "/src/components/TodoTable.vue",
+    "content": "<script setup lang=\"ts\">\nimport { CheckCircle2, Circle } from 'lucide-vue-next';\nimport type { Todo } from '../types/Todo.ts';\nimport { cn } from '../lib/utils.ts';\n\nconst props = defineProps<{ todos: Todo[] }>();\nconst emit = defineEmits<{ (e: 'toggle', id: string): void }>();\n</script>\n\n<template>\n  <div v-if=\"!props.todos?.length\" class=\"py-12 text-center text-gray-500\">暂无待办事项</div>\n  <ul v-else class=\"divide-y divide-gray-100\">\n    <li\n      v-for=\"todo in props.todos\"\n      :key=\"todo.id\"\n      class=\"flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors hover:bg-gray-50\"\n      @click=\"emit('toggle', todo.id)\"\n    >\n      <CheckCircle2 v-if=\"todo.done\" class=\"h-5 w-5 text-green-500\" />\n      <Circle v-else class=\"h-5 w-5 text-gray-300\" />\n      <span :class=\"cn('flex-1 text-sm', todo.done ? 'text-gray-400 line-through' : 'text-gray-800')\">\n        {{ todo.title ?? '未命名' }}\n      </span>\n      <span class=\"text-xs text-gray-400\">{{ (todo.createdAt ?? '').slice(0, 10) }}</span>\n    </li>\n  </ul>\n</template>\n",
+    "description": "待办列表组件"
+  }
+]

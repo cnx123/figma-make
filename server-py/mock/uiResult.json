@@ -1,0 +1,30 @@
+{
+  "pages": [
+    {
+      "pageId": "TodoList",
+      "route": "/",
+      "description": "待办列表页",
+      "layout": "default",
+      "sections": [
+        {
+          "sectionId": "main",
+          "role": "list",
+          "layout": "flex-col",
+          "title": "待办列表",
+          "components": [
+            {
+              "id": "TodoTable",
+              "type": "List",
+              "label": "待办列表",
+              "bindDataModel": "Todo",
+              "bindBehavior": [
+                "toggleTodo"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "themeStrategy": "现代极简风格，浅色背景，靛蓝主色"
+}

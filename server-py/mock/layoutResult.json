@@ -1,0 +1,17 @@
+{
+  "layoutsCode": [
+    {
+      "path": "/src/layouts/MainLayout.vue",
+      "content": "<script setup lang=\"ts\">\nimport { RouterView, RouterLink } from 'vue-router';\nimport { ListTodo } from 'lucide-vue-next';\n</script>\n\n<template>\n  <div class=\"flex min-h-screen flex-col bg-gray-50\">\n    <header class=\"sticky top-0 z-10 border-b border-gray-200 bg-white\">\n      <div class=\"mx-auto flex max-w-4xl items-center gap-2 px-6 py-3\">\n        <ListTodo class=\"h-5 w-5 text-indigo-600\" />\n        <RouterLink to=\"/\" class=\"font-semibold text-gray-900\">待办清单</RouterLink>\n      </div>\n    </header>\n    <main class=\"flex-1\"><RouterView /></main>\n    <footer class=\"border-t border-gray-200 bg-white py-4 text-center text-xs text-gray-400\">\n      © 2026 Todo App · Powered by Vue 3\n    </footer>\n  </div>\n</template>\n",
+      "description": "主布局",
+      "pages": [
+        "TodoList"
+      ]
+    }
+  ],
+  "routeStructure": {
+    "MainLayout": [
+      "TodoList"
+    ]
+  }
+}

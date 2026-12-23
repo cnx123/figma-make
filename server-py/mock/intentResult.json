@@ -1,0 +1,27 @@
+{
+  "product": {
+    "name": "待办清单",
+    "description": "一个简洁的个人待办事项管理应用",
+    "targetUsers": [
+      "个人用户"
+    ],
+    "primaryScenario": "查看今日待办并勾选完成"
+  },
+  "goals": {
+    "primary": [
+      "展示待办列表",
+      "勾选完成状态"
+    ],
+    "secondary": [
+      "显示完成进度"
+    ]
+  },
+  "nonGoals": [
+    "多用户协作",
+    "云端同步"
+  ],
+  "assumptions": [
+    "数据本地模拟"
+  ],
+  "category": "效率工具"
+}

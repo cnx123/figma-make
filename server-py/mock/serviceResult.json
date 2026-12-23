@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "/src/services/todoService.ts",
+      "content": "import type { Todo } from '../types/Todo.ts';\nimport { MOCK_TODOS } from '../data/Todo.ts';\n\nexport function getAllTodos(): Todo[] {\n  return MOCK_TODOS;\n}\n\nexport function getTodoById(id: string): Todo | undefined {\n  return MOCK_TODOS.find(todo => todo.id === id);\n}\n",
+      "description": "待办服务"
+    }
+  ]
+}

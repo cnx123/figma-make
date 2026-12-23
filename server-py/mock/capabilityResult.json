@@ -1,0 +1,35 @@
+{
+  "pages": [
+    {
+      "pageType": "list",
+      "pageId": "TodoList",
+      "description": "待办列表页",
+      "supportedGoals": [
+        "展示待办列表"
+      ]
+    }
+  ],
+  "behaviors": [
+    {
+      "behaviorId": "toggleTodo",
+      "description": "切换待办完成状态",
+      "scope": [
+        "TodoList"
+      ],
+      "optional": false
+    }
+  ],
+  "dataModels": [
+    {
+      "modelId": "Todo",
+      "description": "待办事项",
+      "complexity": "list+detail",
+      "fields": [
+        "id",
+        "title",
+        "done",
+        "createdAt"
+      ]
+    }
+  ]
+}

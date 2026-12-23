@@ -1,0 +1,11 @@
+{
+  "type": "CREATE",
+  "summary": "创建一个待办清单应用，支持查看和勾选待办事项",
+  "tags": [
+    "待办清单",
+    "任务管理",
+    "列表交互"
+  ],
+  "complexity": "SIMPLE",
+  "designAnalysis": null
+}

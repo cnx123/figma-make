@@ -1,0 +1,95 @@
+<script setup lang="ts">
+// Sandpack 预览 (移植自原 SandpackView.tsx, react-ts -> vue-ts)
+// vue-ts 模板走浏览器本地打包器 (vue-cli 环境), 不依赖 CodeSandbox 云端 Nodebox
+import { ref, computed, watch, onMounted } from 'vue';
+import { storeToRefs } from 'pinia';
+import { SandpackProvider, SandpackLayout } from 'sandpack-vue3';
+import { useSandpackStore } from '@/stores/sandpack';
+import { fetchTemplateFiles } from '@/services/api';
+import BuildingLoadingOverlay from '@/components/BuildingLoadingOverlay.vue';
+import SandpackContent from '@/components/SandpackContent';
+
+const sandpackStore = useSandpackStore();
+const { generatedFiles, isAssembling, remountSignal } = storeToRefs(sandpackStore);
+
+const loading = ref(true);
+const sandpackKey = ref('template');
+
+onMounted(async () => {
+  try {
+    const template = await fetchTemplateFiles();
+    sandpackStore.setTemplateFiles(template);
+  } catch (err) {
+    console.error('加载模板失败:', err);
+  } finally {
+    loading.value = false;
+  }
+});
+
+const files = computed(() => {
+  if (!generatedFiles.value) return sandpackStore.templateFiles;
+  const merged = { ...sandpackStore.templateFiles, ...generatedFiles.value };
+  // 已生成真实页面时, 剔除模板欢迎页 (后端已移除, 但模板合并会再次带入)
+  const hasPages = Object.keys(generatedFiles.value).some((p) => p.startsWith('/src/pages/'));
+  if (hasPages) delete merged['/src/pages/Welcome.vue'];
+  return merged;
+});
+
+const options = {
+  externalResources: ['https://cdn.tailwindcss.com'],
+  activeFile: '/src/App.vue',
+  visibleFiles: ['/src/App.vue', '/src/main.ts', '/src/router.ts', '/src/styles.css'],
+  recompileMode: 'immediate' as const,
+  recompileDelay: 300,
+};
+
+// 文件集缩小 (回滚) 或依赖集变化时强制重挂载; 正常生成走增量 updateFile (见 SandpackContent)
+// 依赖集变化必须重挂载: Sandpack 仅在 bundler 状态为 done 时推送更新,
+// 新增依赖的 CDN 拉取若卡住会导致后续所有增量更新被丢弃
+const depsKey = (files: Record<string, { code: string }> | null) => {
+  try {
+    const deps = JSON.parse(files?.['/package.json']?.code || '{}').dependencies || {};
+    return Object.keys(deps).sort().join(',');
+  } catch {
+    return '';
+  }
+};
+let prevGeneratedPaths: string[] = [];
+let prevDepsKey = '';
+watch(generatedFiles, (newFiles) => {
+  const newPaths = newFiles ? Object.keys(newFiles) : [];
+  const removed = prevGeneratedPaths.some((p) => !newPaths.includes(p));
+  const newDepsKey = depsKey(newFiles);
+  const depsChanged = prevDepsKey !== '' && newDepsKey !== prevDepsKey;
+  if (removed || depsChanged) sandpackKey.value = `generated-${Date.now()}`;
+  prevGeneratedPaths = newPaths;
+  prevDepsKey = newDepsKey;
+});
+
+// 看门狗触发的兜底重挂载 (增量更新后 bundler 长时间未 done)
+watch(remountSignal, () => {
+  sandpackKey.value = `generated-${Date.now()}`;
+});
+</script>
+
+<template>
+  <div v-if="loading" class="flex h-full w-full items-center justify-center bg-gray-50 text-gray-500">
+    正在加载 Vue 3 模板...
+  </div>
+  <SandpackProvider
+    v-else
+    :key="sandpackKey"
+    template="vue-ts"
+    theme="light"
+    :files="files"
+    :options="options"
+    :style="{ height: '100%', width: '100%' }"
+  >
+    <div class="sandpack-wrapper relative h-full w-full border-none">
+      <BuildingLoadingOverlay v-if="isAssembling" />
+      <SandpackLayout :style="{ height: '100%', border: 'none', borderRadius: '0' }">
+        <SandpackContent />
+      </SandpackLayout>
+    </div>
+  </SandpackProvider>
+</template>

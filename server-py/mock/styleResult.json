@@ -1,0 +1,5 @@
+{
+  "path": "/src/styles.css",
+  "content": ":root {\n  --color-primary: #4f46e5;\n  --color-background: #f9fafb;\n  --color-text-primary: #111827;\n  --spacing-page: 1.5rem;\n  --radius-default: 0.75rem;\n}\n\nbody {\n  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;\n  background: var(--color-background);\n  color: var(--color-text-primary);\n  line-height: 1.5;\n  margin: 0;\n}\n\n.page-container {\n  max-width: 1280px;\n  margin: 0 auto;\n  padding: var(--spacing-page);\n}\n\n@keyframes fade-in {\n  from { opacity: 0; transform: translateY(4px); }\n  to { opacity: 1; transform: translateY(0); }\n}\n\n.animate-fade-in {\n  animation: fade-in 0.3s ease-out;\n}\n",
+  "description": "全局样式"
+}

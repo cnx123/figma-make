@@ -1,0 +1,30 @@
+# ===== 依赖 / 虚拟环境 =====
+node_modules/
+.pnpm-store/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# ===== 密钥与本地配置 =====
+.env
+.env.*
+!.env.example
+
+# ===== 前端构建产物 =====
+dist/
+*.tsbuildinfo
+
+# ===== 运行时产物 =====
+logs/
+*.log
+uploads/
+
+# ===== 模型 / OCR 数据文件 =====
+*.traineddata
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

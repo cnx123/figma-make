@@ -1,0 +1,53 @@
+{
+  "files": [
+    {
+      "path": "/src/router.ts",
+      "kind": "overwrite",
+      "description": "路由入口",
+      "sourceCorrelation": null,
+      "generatedBy": "appEntry"
+    },
+    {
+      "path": "/src/pages/TodoList.vue",
+      "kind": "new",
+      "description": "待办列表页",
+      "sourceCorrelation": "TodoList",
+      "generatedBy": "page"
+    },
+    {
+      "path": "/src/components/TodoTable.vue",
+      "kind": "new",
+      "description": "待办列表组件",
+      "sourceCorrelation": "TodoTable",
+      "generatedBy": "component"
+    },
+    {
+      "path": "/src/composables/useTodos.ts",
+      "kind": "new",
+      "description": "待办数据逻辑",
+      "sourceCorrelation": "Todo",
+      "generatedBy": "hook"
+    },
+    {
+      "path": "/src/types/Todo.ts",
+      "kind": "new",
+      "description": "待办类型",
+      "sourceCorrelation": "Todo",
+      "generatedBy": "typeDefinition"
+    },
+    {
+      "path": "/src/data/Todo.ts",
+      "kind": "new",
+      "description": "待办模拟数据",
+      "sourceCorrelation": "Todo",
+      "generatedBy": "mockData"
+    },
+    {
+      "path": "/src/lib/utils.ts",
+      "kind": "new",
+      "description": "类名合并工具",
+      "sourceCorrelation": null,
+      "generatedBy": "scaffold"
+    }
+  ]
+}

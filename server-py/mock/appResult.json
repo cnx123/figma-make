@@ -1,0 +1,5 @@
+{
+  "path": "/src/router.ts",
+  "content": "import { createRouter, createWebHashHistory } from 'vue-router';\nimport type { RouteRecordRaw } from 'vue-router';\n\nimport MainLayout from './layouts/MainLayout.vue';\n\nimport TodoList from './pages/TodoList.vue';\n\nconst routes: RouteRecordRaw[] = [\n  {\n    path: '/',\n    component: MainLayout,\n    children: [\n      { path: '', component: TodoList },\n    ],\n  },\n  { path: '/:pathMatch(.*)*', redirect: '/' },\n];\n\nconst router = createRouter({\n  history: createWebHashHistory(),\n  routes,\n});\n\nexport default router;\n",
+  "description": "路由入口"
+}

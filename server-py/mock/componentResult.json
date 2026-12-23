@@ -1,0 +1,34 @@
+{
+  "components": [
+    {
+      "componentId": "TodoTable",
+      "originalId": "TodoTable",
+      "type": "List",
+      "description": "待办事项列表，点击切换完成状态",
+      "props": [
+        {
+          "name": "todos",
+          "type": "Todo[]",
+          "description": "待办列表",
+          "required": true
+        }
+      ],
+      "events": [
+        {
+          "name": "toggle",
+          "description": "切换完成状态",
+          "parameters": [
+            {
+              "name": "id",
+              "type": "string"
+            }
+          ]
+        }
+      ],
+      "dataDependencies": [
+        "Todo"
+      ],
+      "baseComponent": "List"
+    }
+  ]
+}

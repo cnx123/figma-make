@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "/src/lib/utils.ts",
+      "code": "import { clsx, type ClassValue } from 'clsx';\nimport { twMerge } from 'tailwind-merge';\n\nexport function cn(...inputs: ClassValue[]) {\n  return twMerge(clsx(inputs));\n}\n\nexport function generateId(prefix: string = 'id'): string {\n  return prefix + '_' + Math.random().toString(36).slice(2, 10);\n}\n",
+      "description": "cn 与 ID 生成"
+    }
+  ]
+}

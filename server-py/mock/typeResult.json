@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "/src/types/Todo.ts",
+      "code": "export interface Todo {\n  id: string;\n  title: string;\n  done: boolean;\n  createdAt: string;\n}\n",
+      "modelId": "Todo"
+    }
+  ]
+}
