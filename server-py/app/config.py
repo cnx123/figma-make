@@ -13,6 +13,9 @@ MOCK_DIR = BASE_DIR / "mock"
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
+# 语音识别：主引擎为 DeepSeek ASR 云端大模型（复用 DEEPSEEK_API_KEY）；本机 Whisper 作为兜底缓存目录
+WHISPER_CACHE_DIR = Path(os.getenv("WHISPER_CACHE_DIR", str(BASE_DIR / ".cache" / "whisper")))
+
 # 社区 code design MCP server (one-shot-ui): 确定性设计稿解析, 本地 stdio, 无需 API Key
 MCP_SERVER_ENTRY = BASE_DIR / "mcp-server" / "node_modules" / "one-shot-ui" / "dist" / "mcp.mjs"
 MCP_PARSE_TIMEOUT = int(os.getenv("MCP_PARSE_TIMEOUT", "180"))
@@ -21,12 +24,10 @@ MCP_PARSE_TIMEOUT = int(os.getenv("MCP_PARSE_TIMEOUT", "180"))
 # 事件名与原版 Traditional 流程完全一致, 保证前端思维链契约不变
 NODE_HANDLERS: dict[str, dict] = {
     "analysisNode": {"type": "analysis", "key": "analysis"},
-    "intentNode": {"type": "intent", "key": "intent"},
     "capabilityNode": {"type": "capabilities", "key": "capabilities"},
     "uiNode": {"type": "ui", "key": "ui"},
     "componentNode": {"type": "components", "key": "components"},
     "structureNode": {"type": "structure", "key": "structure"},
-    "dependencyNode": {"type": "dependency", "key": "dependency"},
     "typeNode": {"type": "types", "key": "types"},
     "utilsNode": {"type": "utils", "key": "utils"},
     "mockDataNode": {"type": "mockData", "key": "mockData"},
@@ -39,6 +40,8 @@ NODE_HANDLERS: dict[str, dict] = {
     "appGenNode": {"type": "app", "key": "app"},
     "assembleNode": {"type": "files", "key": "files"},
     "postProcessNode": {"type": "files", "key": "files"},
+    # 需求验收: 先推修复后的 files (若有修复), 再推 requirementCheck 摘要
+    "requirementCheckNode": {"events": [("files", "files"), ("requirementCheck", "requirementCheck")]},
     # 运行检查: 先推修复后的 files (若有修复), 再推 verify 摘要
     "verifyNode": {"events": [("files", "files"), ("verify", "verify")]},
 }
@@ -61,4 +64,13 @@ EDIT_NODE_HANDLERS: dict[str, dict] = {
     "postProcessNode": {"type": "files", "key": "files"},
     "verifyNode": {"events": [("files", "files"), ("verify", "verify")]},
     "selfCheckNode": {"type": "selfCheck", "key": "selfCheck"},
+}
+
+# 知识库问答工作流 (语义扩充 -> 向量化 -> 向量检索 -> TOP3 排序 -> 整合生成回答)
+KNOWLEDGE_NODE_HANDLERS: dict[str, dict] = {
+    "kbExpandNode": {"type": "kbExpand", "key": "kbExpand"},
+    "kbVectorizeNode": {"type": "kbVectorize", "key": "kbVectorize"},
+    "kbRetrieveNode": {"type": "kbRetrieve", "key": "kbRetrieve"},
+    "kbRankNode": {"type": "kbRank", "key": "kbRank"},
+    "kbIntegrateNode": {"events": [("kbAnswer", "kbAnswer"), ("reply", "reply")]},
 }

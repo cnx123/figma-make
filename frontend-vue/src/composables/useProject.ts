@@ -3,6 +3,7 @@ import { toast } from 'vue-sonner';
 import { useChatStore } from '@/stores/chat';
 import { useSandpackStore } from '@/stores/sandpack';
 import { deleteProject } from '@/services/api';
+import { removeConversationFromHistory } from '@/composables/useConversations';
 
 export function useProject() {
   const chatStore = useChatStore();
@@ -37,6 +38,8 @@ export function useProject() {
     } catch (error) {
       console.warn('清理后端项目数据失败:', error);
     }
+    // 同时删掉后端的这条历史对话 (对话 ID 与项目 ID 一致)
+    await removeConversationFromHistory(oldProjectId);
 
     if (!options.silent) toast.success('已删除整个项目');
     return true;

@@ -35,7 +35,7 @@ src/
 
 ## 关键机制
 
-- SSE 事件契约与原版一致: analysis → intent → … → files → done
+- SSE 事件链: analysis(含产品意图+验收标准) → capabilities → … → files → requirementCheck(DeepSeek 需求验收) → verify(运行检查) → done
 - 思维链按 5 阶段聚合 (规划/基础建设/逻辑构建/视图构建/应用组装)，阶段完成自动折叠
 - 生成文件通过 `sandpack.updateFile` 增量更新触发 HMR；版本回滚导致文件集缩小时强制重挂载
 - 版本快照支持回滚；代码视图支持文件树 + 多标签编辑 + ZIP 下载

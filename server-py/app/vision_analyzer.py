@@ -539,13 +539,15 @@ def vision_summary(vision: dict) -> dict:
     if not vision:
         return {"enabled": False}
     regions = vision.get("regions") or {}
+    header = vision.get("header") or {}
+    header_buttons = [b.get("text") for b in (header.get("buttons") or []) if b.get("text")]
     return {
         "enabled": True,
         "model": vision.get("_model"),
         "nav": [n.get("label") for n in (vision.get("nav") or []) if n.get("label")],
         "pageTitle": vision.get("pageTitle"),
         "pageSubtitle": vision.get("pageSubtitle"),
-        "buttons": [
+        "buttons": header_buttons or [
             f"{cid}:{r.get('text')}" for cid, r in regions.items()
             if r.get("role") == "button" and r.get("text")
         ],

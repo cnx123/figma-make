@@ -13,6 +13,12 @@ from ..prompts.view import (
     PAGE_GEN_SYSTEM_PROMPT,
     STYLE_GEN_SYSTEM_PROMPT,
 )
+from ..requirement_audit import (
+    build_component_contract_table,
+    build_data_inventory,
+    format_acceptance_criteria,
+    state_user_request,
+)
 from ..retry import with_retry
 from ..schemas import CompGen, LayoutNodeOutput, PageGen, StyleGen
 
@@ -32,6 +38,8 @@ def _component_prompt(target: dict, context: dict) -> str:
     services = context.get("services") or []
     utils = context.get("utils") or []
     types = context.get("types") or []
+    user_request = str(context.get("userRequest") or "")
+    criteria_text = format_acceptance_criteria(context.get("acceptanceCriteria"))
 
     hooks_list = "\n".join(f"- {h.get('path', '').rsplit('/', 1)[-1].replace('.ts', '')} (路径: {h.get('path')})" for h in hooks)
     services_list = "\n".join(f"- {s.get('path')}" for s in services)
@@ -40,6 +48,12 @@ def _component_prompt(target: dict, context: dict) -> str:
 
     return f"""
 请生成以下组件的 Vue 3 SFC 代码:
+
+【用户原始需求 (组件必须支撑其中点名的交互/功能)】
+{user_request or '按组件规格实现'}
+
+【验收标准 (acceptanceCriteria，组件实现必须支撑其中与本组件相关的条目，不得偏离或改成其他业务)】
+{criteria_text}
 
 【目标组件】
 Path: {target.get('path')}
@@ -68,11 +82,16 @@ Spec: {json.dumps(target.get('spec'), ensure_ascii=False, indent=2)}
 【要求】
 1. **数据获取优先级**: Composables > Services > Props。有可用 composable 时必须使用！
 2. 使用 Tailwind CSS，图标用 lucide-vue-next，禁止 React 生态库和 @/ 别名。
-3. 严格实现 Spec 中的 Props (defineProps) 和 Events (defineEmits)。
+3. 严格实现 Spec 中的 Props (defineProps) 和 Events (defineEmits)，名称逐字一致。
 4. 组件导入带 .vue 扩展名，类型/composable 导入带 .ts 扩展名，全部相对路径。
 5. 处理 loading 状态；空值保护 (?. / ?? / v-if)；模板禁止直接插值渲染对象。
 6. Hash 路由导航: RouterLink 或 useRouter().push。
-7. 禁止任何注释。
+7. **显式交互功能必须真实可运行 (CRITICAL)**:
+   - 若组件是轮播 (Carousel) 或用户需求点名轮播/自动播放: 必须用 v-for 渲染多个 slide，维护当前索引状态，
+     实现 setInterval 自动轮播 (onBeforeUnmount 清理)、上一张/下一张按钮、指示点点击切换；只要传入非空有效数据就渲染第一张 slide，
+     不能只做静态容器或总是显示空态。
+   - 标签页/弹窗/图表/搜索筛选等组件也必须实现真实可点击/可切换/可过滤的交互，不能只做外壳。
+8. 禁止任何注释。
 """
 
 
@@ -100,35 +119,91 @@ async def generate_component(state: dict) -> dict:
         return {"componentsCode": []}
 
 
+def _page_plan_summary(target: dict, ui_pages: list[dict]) -> str:
+    if not ui_pages:
+        return ""
+    name = str(target.get("path", "")).rsplit("/", 1)[-1].replace(".vue", "")
+    related = None
+    for page in ui_pages:
+        if not isinstance(page, dict):
+            continue
+        if page.get("pageId") in {name, target.get("sourceCorrelation")}:
+            related = page
+            break
+    if not related:
+        return ""
+    sections = related.get("sections") or []
+    lines = [f"- 路由: {related.get('route', '')}；页面说明: {related.get('description', '')}"]
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        comps = []
+        for comp in section.get("components") or []:
+            if isinstance(comp, dict):
+                comps.append(
+                    f"{comp.get('id', '')}({comp.get('type', '')}/{comp.get('label', '')}"
+                    + (f"/数据:{comp.get('bindDataModel')}" if comp.get("bindDataModel") else "")
+                    + ")"
+                )
+        lines.append(
+            f"  - 区块 {section.get('sectionId', '')} [{section.get('role', '')}/{section.get('layout', '')}] "
+            f"{section.get('title', '')}: " + ("、".join(comps) or "无")
+        )
+    return "\n".join(lines)
+
+
 def _page_prompt(target: dict, context: dict) -> str:
     components = context.get("components") or []
+    components_spec = context.get("componentsSpec") or []
     hooks = context.get("hooks") or []
-    available_components = "\n".join(f"- {c.get('path')}" for c in components)
+    mock_data = context.get("mockData") or []
+    types = context.get("types") or []
+    services = context.get("services") or []
+    user_request = str(context.get("userRequest") or "")
+    ui_pages = context.get("uiPages") or []
+    criteria_text = format_acceptance_criteria(context.get("acceptanceCriteria"))
+
+    contracts_table = build_component_contract_table(components, components_spec)
+    data_inventory = build_data_inventory(mock_data, types, hooks, services)
     hooks_detail = "\n\n".join(
         f"File: {h.get('path')}\nCode:\n{h.get('content') or h.get('code', '')}" for h in hooks
     ) or '无'
+    plan_summary = _page_plan_summary(target, ui_pages)
     return f"""
 请生成以下页面的 Vue 3 SFC 代码:
+
+【用户原始需求 (必须完整落地，用户明确点名的功能/交互不得遗漏或降级为静态展示)】
+{user_request or '无'}
+
+【验收标准 (acceptanceCriteria，本页面必须覆盖 pages 指向本页面的条目；没有 pages 约束但属于全站核心功能的也必须落地)】
+{criteria_text}
 
 【目标页面】
 Path: {target.get('path')}
 Description: {target.get('description')}
 Source Correlation: {target.get('sourceCorrelation')}
+{("【页面 UI 规划】\n" + plan_summary) if plan_summary else ""}
 
-【可用业务组件 (只能从这里导入)】
-{available_components or '无 (请使用原生 HTML + Tailwind 构建基础 UI)'}
+【可用业务组件真实接口表 (CRITICAL: 只能从这里 import；Props/Emits 名称必须逐字匹配，只能传表中 Props，只能监听表中 Emits)】
+{contracts_table}
 
-【可用 Composables 完整代码 (必须使用, 导入名必须与 export 的函数名完全一致)】
+【可用数据源 (Mock 数据 / 类型字段 / Composables / Services 的真实导出)】
+{data_inventory}
+
+【可用 Composables 完整代码 (优先使用；导入名必须与 export 的函数名完全一致)】
 {hooks_detail}
 
-【要求】
-1. 组装可用组件构建页面；composable 获取数据并传给子组件 (data 重命名解构)。
-2. 🚨 composable 导入名必须与其真实导出名逐字一致: 若代码中是 export function useTodo, 则必须 import {{ useTodo }}, 严禁臆造 useTodos 等不存在的导出名。
-3. 页面只含 main 内容区 (max-w-6xl mx-auto p-6 space-y-6)，不含 Header/Footer/Sidebar，禁止 min-h-screen。
-4. 处理 loading (v-if) 与空值保护；详情页返回按钮 ArrowLeft + RouterLink。
-5. 动态路由参数用 useRoute().params.id；导航用 RouterLink / useRouter。
-6. 组件导入带 .vue 扩展名，composable/类型导入带 .ts 扩展名，相对路径，禁止 @/。
-7. 禁止任何注释；禁止臆造不存在的组件。
+【页面组装硬性要求】
+1. 严格按接口表组装组件: 传给组件的 prop 名、监听的事件名必须与接口表完全一致；
+   禁止出现接口表未声明的 prop 或 event（例如组件要 `banners` / `activeIndex` / `@slide-change`，不能写 `:slides` / `:active` / `@change`）。
+2. 接口表标为「必填」的 Props 必须全部传入，且类型/字段结构匹配；轮播、列表、分类等展示组件必须传入真实非空数据。
+   没有对应 Composable 时，从上面的 `/src/data/*.ts` 导入真实 mock 导出（导出名逐字一致），禁止自造简化对象数组覆盖组件数据结构。
+3. 组件 import 后必须在模板里实际渲染；用户原始需求明确点名的功能（轮播/自动播放/搜索/筛选/购物车/弹窗/标签页/图表等）必须实际出现在页面中。
+4. composable 导入名必须与真实导出名逐字一致；composable 返回的 data 用 computed 兜底 (?? []) 后传给组件。
+5. 页面只含 main 内容区 (max-w-6xl mx-auto p-6 space-y-6)，不含 Header/Footer/Sidebar，禁止 min-h-screen。
+6. 处理 loading (v-if) 与空值保护；详情页返回按钮 ArrowLeft + RouterLink。
+7. 动态路由参数用 useRoute().params.id；导航用 RouterLink / useRouter。
+8. 组件/数据/类型/composable 导入都带明确扩展名 (.vue/.ts)，相对路径，禁止 @/；禁止注释；禁止臆造不存在的组件、导出或字段。
 """
 
 
@@ -176,14 +251,7 @@ async def layout_node(state: dict) -> dict:
     product = intent.get("product") or {}
     product_info = f"产品: {product.get('name', 'App')}\n类型: {intent.get('category', 'Web应用')}"
 
-    user_request = ""
-    for message in reversed(state.get("messages") or []):
-        content = getattr(message, "content", None) or (message.get("content") if isinstance(message, dict) else None)
-        if content:
-            if isinstance(content, list):
-                content = " ".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in content)
-            user_request = str(content)
-            break
+    user_request = state_user_request(state)
 
     human_prompt = f"""
 请分析以下页面，生成合适的 Layout 组件 (Vue 3 SFC)。
@@ -199,6 +267,9 @@ async def layout_node(state: dict) -> dict:
 
 【用户原始需求】
 {user_request[:500] or '无'}
+
+【验收标准 (路由与页面入口必须能到达承载需求的页面)】
+{format_acceptance_criteria((state.get("analysis") or {}).get("acceptanceCriteria"))}
 
 【要求】
 1. 默认只生成全宽内容容器 (div + main + RouterView)，**不要生成** Header/Footer/Sidebar/Navbar/品牌 logo/全局导航；只有用户明确要求导航栏/页头/页脚/侧边栏时才加最小导航

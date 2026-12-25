@@ -40,14 +40,19 @@ copy .env.example .env                          # 填入 DEEPSEEK_API_KEY
 ### MCP 工作流 (设计稿图片 → 代码)
 
 ```
-designParseNode  → codePlanNode → codeGenNode → assembleNode → postProcessNode → verifyNode
-   社区 MCP           DeepSeek       DeepSeek 并行     复用主流程组装                 真跑构建 + 自动修复
+designParseNode   → codePlanNode → codeGenNode → assembleNode → postProcessNode → verifyNode
+DeepSeek Flash 识图   DeepSeek       DeepSeek 并行     复用主流程组装                 真跑构建 + 自动修复
 ```
 
-- **designParseNode**: 真实调用社区 code design MCP server
-  [`one-shot-ui`](https://www.npmjs.com/package/one-shot-ui)（本地 stdio，无需 API Key），
-  逐个调用 `extract` / `tokens` / `plan` 三个工具，把确定性解析结果（画布尺寸、色板 hex、
-  字号/字重、区域坐标、OCR 文本、间距/圆角/阴影、布局策略）压缩成"设计 IR"。
+- **designParseNode**: 布局、颜色、文字全部交给 **DeepSeek Flash 视觉识图**（`VISION_MODEL=deepseek-flash`，
+  不再依赖 one-shot-ui MCP 与本地像素测量）：
+  1. 先整图调用一次，解析页面类型、侧边栏/顶栏/页头、色板、字体规范、卡片网格与每张卡片的 bbox；
+  2. 再按 bbox 用 PIL 裁剪放大（长边 1400px，最多放大 2.6 倍），并发调用 DeepSeek Flash 精细解析侧边栏、
+     顶栏、页头和每张卡片，逐字读取文案、内部元素 0~1 坐标、`#RRGGBB` 颜色、字号、指标数值、图表系列/坐标轴/
+     环形图分段、表格行列与列表项；
+  3. 归一化为 `blueprint + vision + designSpec`，布局壳（`SideNav/TopBar/Page`）按大模型给出的几何/颜色/
+     文案/图标确定性渲染，卡片组件由 DeepSeek 按解析出的卡片规范 JSON 生成；
+  4. 视觉调用关闭深度思考（`thinking: disabled`）并强制 JSON 输出，解析更稳定、延迟更低。
 - **codePlanNode**: DeepSeek 结构化输出文件规划（1 页面 + 2~5 组件，含每个文件对应的设计稿区域）。
 - **codeGenNode**: DeepSeek 并行生成 Vue 3 SFC（Tailwind 任意值语法精确还原 hex/px/字号），
   `router.ts` 与 `styles.css` 由程序确定性生成。
@@ -55,6 +60,26 @@ designParseNode  → codePlanNode → codeGenNode → assembleNode → postProce
   不触发 `--reload`），构建失败时把报错和出错文件交给模型修复，最多 `VERIFY_FIX_ROUNDS` 轮，
   修完的文件通过 `files` 事件回推给前端预览。
 - 事件类型：`designParse` / `codePlan` / `codeGen` / `files` / `verify`（前端思维链按 MCP 流程渲染）。
+
+### 需求验收 (requirementCheck) 说明
+
+标准生成流程在 `postProcessNode` 之后、`verifyNode` 之前新增 **requirementCheckNode**，
+用 DeepSeek 做「用户需求 → 最终代码」的语义闭环验收：
+
+- **一次调用合并 analysis/intent**：`analysisNode` 同时产出需求分析、产品意图 `intent` 和
+  3~6 条 `acceptanceCriteria`（页面/功能/交互/玩法/关键文案/视觉要求），后续能力规划、
+  页面/组件/布局/router 生成都会带上验收项，避免偏离用户原始需求。
+- **全量需求验收**：把用户原始需求 + acceptanceCriteria + 项目代码快照（router/页面/组件完整代码，
+  其余文件导出摘要）交给 DeepSeek 逐条核对，只报有代码证据的 blocker/major 缺口（写错业务、
+  缺页面/交互不可用/占位假按钮等）。
+- **最小定向修复 + 复验**：缺口只修涉及文件（最多 3 个），保留现有组件接口/路由/无关代码，
+  最多 `VERIFY_REQUIREMENT_ROUNDS`（默认 2）轮，每轮修完重新验收；修复文件通过 `files` 事件
+  回推前端，最终由 `verifyNode` 真跑 `vite build` 兜底。异常/超时会降级为跳过验收，不阻塞生成。
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `REQUIREMENT_CHECK_ENABLED` | `1` | 设为 `0` 关闭需求验收节点 |
+| `VERIFY_REQUIREMENT_ROUNDS` | `2` | 需求缺口定向修复最多轮数（0~3） |
 
 ### 运行检查 (verify) 说明
 
@@ -114,15 +139,16 @@ editIntentNode ─┬─(action=answer)─→ END（只给建议/答复，不改
 
 ### 修改自测 (selfCheck) 与自检脚本
 
-**selfCheckNode**（改码链路的最后一步）不调模型，只做可以判定的核对，
-避免「模型说改好了 / 构建过了」但其实没改到点上：
+**selfCheckNode**（改码链路的最后一步）先做确定性核对，再调用 **DeepSeek 对全量项目代码做验收复核**，
+避免「模型说改好了 / 构建过了」但其实没改到点上，也避免只盯 diff 导致的臆测和误报：
 
 | 检查 | 判定 |
 | --- | --- |
-| 真的产生了 diff | 改动文件数 > 0（忽略自动同步的 `/package.json`） |
-| 目标文件覆盖 | `editIntent.targets` 里的文件必须出现在 diff 里 |
-| 需求要素落到代码 | 用户原话里的 `#RRGGBB`、`NNpx`、`「文案」` 必须出现在改动内容里 |
-| 旧内容被替换 | 「把 A 改成 B」/「删掉 A」里的 A 不能残留在改动内容里 |
+| 真的产生了 diff | 改动文件数 > 0（忽略自动同步的 `/package.json`）与构建通过是硬条件 |
+| 需求要素落到代码 | 只把 hex/px、明确替换/新增的字面量当硬性检查；「淘宝式电商」等风格/主题/泛化词不进入字面量校验 |
+| 旧内容被替换 | 「把 A 改成 B」/「删掉 A」里的精确旧字面量不能残留在改动内容里 |
+| DeepSeek 全量复核 | 把**所有项目文件**完整源码 + 本轮 diff + 计划/验收要点发给 DeepSeek 主模型；核对需求是否真正渲染/生效，以及 props/emit、类型、数据字段、路由、导入导出等跨文件契约是否闭环；只报有代码证据的阻塞问题 |
+| 自动重修闭环 | 复核不通过时带反馈重修（默认最多 3 轮，`EDIT_REPAIR_ROUNDS` 可调），重修目标可包含复核建议的 types/data/router 等关联文件（最多 6 个）；轮次用完后仍有争议时再做一次「最终确认」复核，只有确凿阻塞问题才判失败 |
 
 结果作为 `selfCheck` 事件推给前端（步骤名「修改自测」），`ok=false` 时该步骤标红并给出原因，
 文件与预览不受影响（已经修好的代码照常可用）。
@@ -148,24 +174,22 @@ uvicorn 子进程重新拉起，行为确定：
 .\.venv\Scripts\python.exe scripts\dev_server.py --port 7002
 ```
 
-安装 MCP server：
-
-```bash
-cd server-py/mcp-server && npm install one-shot-ui
-```
-
-验证脚本：`scripts/verify_mcp.py`（列工具并解析指定图片）、`scripts/e2e_mcp_test.py`（上传→MCP→DeepSeek→files 端到端）、
+验证脚本：`scripts/e2e_mcp_test.py`（上传→DeepSeek Flash 识图→DeepSeek 规划/生成→真跑构建端到端）；
+旧 `scripts/verify_mcp.py` / `mcp_client.py` 仅保留作历史参考，主流程已不再调用 one-shot-ui。
 `scripts/test_verify.py`（运行检查自测：`--break` 会注入语法错误验证自动修复闭环）。
 
 > 注：`vue-router` 固定 `4.5.0`。4.6+ 的 `vue-router.prod.cjs` 含 Sandpack（vue-cli 内置旧版 Babel）无法解析的语法，会导致预览报 `SyntaxError`。
 
-## 流程节点 (20 个, 与原版同名)
+## 流程节点 (19 个)
 
-analysis → intent → capability → ui → component → structure → dependency →
+analysis(含产品意图+验收标准) → capability → ui → component → structure →
 type → utils → mockData → service → hooks(composables) → componentSubgraph(并行) →
-pageSubgraph(并行) → layout → styleGen → appGen(router.ts) → assemble → postProcess → verify
+pageSubgraph(并行) → layout → styleGen → appGen(router.ts) → assemble → postProcess →
+requirementCheck(DeepSeek 需求验收+定向修复) → verify
 
-> 分析/规划/生成节点全部跑完后才组装、才做运行检查；运行检查只修报错文件，不改布局与文案。
+> 原 `intentNode` 已合并进 `analysisNode`（一次调用产出 intent + acceptanceCriteria）；
+> 原 `dependencyNode` 静态占位节点已删除（依赖扫描由 `assembleNode` 按真实 import 完成）。
+> 分析/规划/生成节点全部跑完后才组装，再依次做需求验收与运行检查（真跑 `vite build`）。
 
 ### 生成代码去重（postProcess）
 

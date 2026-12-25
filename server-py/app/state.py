@@ -34,6 +34,7 @@ class GraphState(TypedDict, total=False):
     styles: dict | None
     app: dict | None
     files: dict | None
+    requirementCheck: dict | None
     verify: dict | None
 
 

@@ -4,16 +4,15 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
-# ==================== Step 0: 需求分析 ====================
-class Analysis(BaseModel):
-    type: Literal["CREATE", "MODIFY", "QA", "CHIT_CHAT"] = Field(description="用户意图类型")
-    summary: str = Field(description="针对用户需求的简要中文总结")
-    tags: list[str] = Field(description="相关技术标签或关键词(中文)")
-    complexity: Literal["SIMPLE", "MEDIUM", "COMPLEX"] = Field(description="任务复杂度")
-    designAnalysis: Optional[str] = Field(default=None, description="设计意图描述, 无则为 null")
+# ==================== Step 0: 需求分析 + 产品意图 + 验收标准 (合并原 analysis / intent 两跳) ====================
+class AcceptanceCriterion(BaseModel):
+    id: str = Field(description="验收项编号, 如 AC1 / AC2")
+    requirement: str = Field(description="用户明确提出的需求点(中文), 必须能在生成代码里被检查")
+    verification: str = Field(description="如何在最终页面/代码中判断该需求已落地(可观察的文案/交互/路由/数据)")
+    pages: list[str] = Field(default_factory=list, description="承载该需求的页面 pageId 或路由(未知可留空)")
+    priority: Literal["high", "medium", "low"] = Field(default="high", description="优先级, 用户明确点名的页面/功能为 high")
 
 
-# ==================== Step 1: 产品意图 ====================
 class Product(BaseModel):
     name: str = Field(description="应用名称")
     description: str = Field(description="应用描述")
@@ -32,6 +31,19 @@ class Intent(BaseModel):
     nonGoals: list[str] = Field(description="不需要实现的目标")
     assumptions: Optional[list[str]] = Field(default=None, description="设计假设")
     category: str = Field(description="应用类型")
+
+
+class Analysis(BaseModel):
+    type: Literal["CREATE", "MODIFY", "QA", "CHIT_CHAT"] = Field(description="用户意图类型")
+    summary: str = Field(description="针对用户需求的简要中文总结, 必须保留用户点名的页面/功能/游戏玩法")
+    tags: list[str] = Field(description="相关技术标签或关键词(中文)")
+    complexity: Literal["SIMPLE", "MEDIUM", "COMPLEX"] = Field(description="任务复杂度")
+    designAnalysis: Optional[str] = Field(default=None, description="设计意图描述, 无则为 null")
+    intent: Intent = Field(description="产品意图(原 intentNode 职责, 同一次调用产出)")
+    acceptanceCriteria: list[AcceptanceCriterion] = Field(
+        default_factory=list,
+        description="3-6 条从用户需求逐条拆出的可验收标准, 覆盖用户点名的页面、功能、玩法、关键文案、数据与视觉风格",
+    )
 
 
 # ==================== Step 2: 能力分析 ====================
@@ -212,6 +224,21 @@ class Composables(BaseModel):
 
 
 # ==================== Step 12/13: 组件/页面代码 ====================
+class RequirementIssue(BaseModel):
+    criterionId: str = Field(description="对应验收项 id (如 AC1); 若不属于具体条目则填 GENERAL")
+    requirement: str = Field(description="未满足的用户需求点(中文)")
+    severity: Literal["blocker", "major", "minor"] = Field(description="blocker=核心需求整块缺失或业务做错; major=只做了一部分/交互不可用; minor=小瑕疵")
+    problem: str = Field(description="代码中实际存在的问题与证据(中文), 指明文件/缺少的元素或逻辑")
+    fixFiles: list[str] = Field(default_factory=list, description="需要修改的现有文件路径(必须来自给定文件清单, 最多3个)")
+    fixInstruction: str = Field(description="针对该问题的最小修复要求(中文, 具体可执行)")
+
+
+class RequirementCheckResult(BaseModel):
+    ok: bool = Field(description="所有 blocker/major 验收项是否都已真实落地")
+    summary: str = Field(description="一句话总结(中文)")
+    issues: list[RequirementIssue] = Field(default_factory=list, description="未满足的验收项; 全部满足时为空数组")
+
+
 class CompGen(BaseModel):
     path: str = Field(description="组件文件路径, 必须以 .vue 结尾, 如 /src/components/NovelCard.vue")
     content: str = Field(description="完整的 Vue 3 SFC 代码 (<script setup lang=\"ts\"> + <template>), 使用 Tailwind CSS")

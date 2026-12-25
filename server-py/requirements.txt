@@ -12,3 +12,13 @@ mcp>=1.0
 pillow>=10.0
 numpy>=1.26
 scipy>=1.11
+# 知识库: LangChain 文档解析/语义切分 + 本地中文向量模型 + Chroma 向量数据库
+langchain-text-splitters>=1.0
+langchain-community>=0.4
+docx2txt>=0.8
+fastembed>=0.4
+chromadb>=1.0
+python-docx>=1.1
+# 语音识别结果统一转简体中文 + 高速 CPU 推理 (faster-whisper / CTranslate2)
+opencc-python-reimplemented>=0.1.7
+faster-whisper>=1.2.1

@@ -10,5 +10,9 @@
 frontend-vue/dist
 server-py/logs
 server-py/uploads
+# 本机离线语音模型缓存 (约 3GB, 容器内走 DeepSeek ASR 云端, 不需要打进镜像)
+server-py/.cache
+# 密钥文件不进入构建上下文
+**/.env
 *.rar
 *.zip

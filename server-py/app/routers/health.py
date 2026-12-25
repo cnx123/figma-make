@@ -21,8 +21,10 @@ TRACKED_MODULES = [
     "app.runtime_verifier",
     "app.edit_flow",
     "app.memory_store",
+    "app.conversation_store",
     "app.nodes.assembly",
     "app.routers.chat",
+    "app.routers.conversations",
     "app.routers.project",
     "app.routers.health",
 ]

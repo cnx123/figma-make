@@ -20,10 +20,10 @@ export type ViewMode = 'preview' | 'code';
 export type SandpackFiles = Record<string, { code: string }>;
 
 export type TraditionalStepType =
-  | 'analysis' | 'intent' | 'capabilities' | 'ui' | 'components'
-  | 'structure' | 'dependency' | 'types' | 'utils' | 'mockData'
+  | 'analysis' | 'capabilities' | 'ui' | 'components' | 'structure'
+  | 'types' | 'utils' | 'mockData'
   | 'service' | 'hooks' | 'componentsCode' | 'pagesCode'
-  | 'layouts' | 'styles' | 'app' | 'files' | 'verify';
+  | 'layouts' | 'styles' | 'app' | 'files' | 'requirementCheck' | 'verify';
 
 // MCP 工作流 (设计稿图片 -> 社区 code design MCP 解析 -> DeepSeek 生成)
 export type McpStepType = 'designParse' | 'codePlan' | 'codeGen' | 'verify';
@@ -31,11 +31,15 @@ export type McpStepType = 'designParse' | 'codePlan' | 'codeGen' | 'verify';
 // 对话式修改工作流 (已有代码 -> 意图判断 -> 增量修改 -> 运行检查)
 export type EditStepType = 'editIntent' | 'editApply' | 'verify' | 'selfCheck';
 
-export type StepType = TraditionalStepType | McpStepType | EditStepType;
+// 知识库问答工作流 (问题语义扩充 -> 向量化 -> 向量检索 -> TOP3 排序 -> 整合回答)
+export type KnowledgeStepType =
+  | 'kbExpand' | 'kbVectorize' | 'kbRetrieve' | 'kbRank' | 'kbAnswer';
+
+export type StepType = TraditionalStepType | McpStepType | EditStepType | KnowledgeStepType;
 export type Phase =
   | 'planning' | 'foundation' | 'logic' | 'view' | 'assembly'
-  | 'mcpPlanning' | 'mcpView' | 'editPlanning' | 'editView';
-export type FlowType = 'traditional' | 'mcp' | 'edit';
+  | 'mcpPlanning' | 'mcpView' | 'editPlanning' | 'editView' | 'kbFlow';
+export type FlowType = 'traditional' | 'mcp' | 'edit' | 'knowledge';
 
 export interface VersionChanges {
   added: string[];
@@ -75,8 +79,63 @@ export interface StreamEvent {
   [key: string]: unknown;
 }
 
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  preview: string;
+  projectName?: string;
+  hasFiles?: boolean;
+}
+
+export interface ConversationRecord {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  projectId: string;
+  projectName: string;
+  currentVersion: number;
+  currentFlow: FlowType | null;
+  messages: ChatMessage[];
+  messageThoughts: Record<string, ThoughtItem[]>;
+  versions: ProjectVersion[];
+  files: Record<string, string> | null;
+}
+
 export const FIGMA_URL_REGEX =
   /https?:\/\/([\w.-]+\.)?figma\.com\/(file|design|proto|board)\/[\w-]+/i;
+
+export interface KnowledgeDocument {
+  id: string;
+  name: string;
+  size: number;
+  charCount: number;
+  chunkCount: number;
+  chunkSize?: number;
+  chunkOverlap?: number;
+  embeddingModel?: string;
+  vectorDim?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 聊天框选中的单个知识库 (可多选, 发给后端走知识库问答工作流) */
+export interface KnowledgeSelection {
+  docId: string;
+  docName: string;
+}
+
+export interface KnowledgeDocumentsResponse {
+  documents: KnowledgeDocument[];
+  total: number;
+  totalChunks: number;
+  embeddingModel: string;
+  chunkSize: number;
+  chunkOverlap: number;
+}
 
 export function isFigmaUrl(content: string): boolean {
   return FIGMA_URL_REGEX.test(content);

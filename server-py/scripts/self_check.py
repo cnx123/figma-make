@@ -239,7 +239,32 @@ def check_self_test() -> str:
         raise AssertionError("计划中多余的无需改动文件被误判失败: " + partial["message"])
     if partial.get("unchangedTargets") != ["/src/components/MetricCard.vue"]:
         raise AssertionError("未记录无需改动的计划文件")
-    return "正常改动通过, 空改动被拦下, 多余未改目标不误报"
+
+    # 风格/主题描述(“淘宝式电商”)和泛化词(“游戏”)不能当硬性字面量，否则会误报“自测未通过”
+    style_before = {
+        "/src/pages/ShopHome.vue": (
+            "<template><div class=\"bg-[#3B82F6]\"><h1>热门游戏</h1>"
+            "<button>查看详情</button></div></template>"
+        ),
+    }
+    style_after = {
+        "/src/pages/ShopHome.vue": (
+            "<template><div class=\"bg-[#FF5000]\"><h1>限时秒杀</h1>"
+            "<button>立即购买</button></div></template>"
+        ),
+    }
+    style_req = "去掉游戏内容，把网站改成“淘宝式电商”风格，主色改成 #FF5000，把“查看详情”改成“立即购买”"
+    style = verify_edit(
+        style_before, style_after, targets=["/src/pages/ShopHome.vue"],
+        plan="首页改成淘宝式电商风格，主色 #FF5000，按钮改成立即购买",
+        request=style_req, build={"ok": True},
+        checks=[{"description": "风格", "mustContain": ["淘宝式电商"], "mustNotContain": ["游戏"]}],
+    )
+    if not style["ok"]:
+        raise AssertionError("风格描述/泛化词被误判成必须出现的字面量: " + style["message"])
+    if style.get("missing"):
+        raise AssertionError("风格描述被塞进了缺失字面量: " + str(style.get("missing")))
+    return "正常改动通过, 空改动被拦下, 多余未改目标不误报, 风格描述/泛化词不误报"
 
 
 # --------------------------------------------------------------- 5. 真实构建

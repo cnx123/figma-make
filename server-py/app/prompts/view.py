@@ -67,7 +67,13 @@ COMP_GEN_SYSTEM_PROMPT = """
 4. **样式指南**: 现代极简 (Linear/Vercel 风格)；lucide-vue-next 图标；
    工具栏/面板组件不自带边框 (由页面/Layout 控制)；响应式 md:/lg:；动态类用 :class="cn(...)"。
 5. **事件**: 通过 defineEmits 声明，emit('rowClick', item) 触发；不要直接修改 props。
-6. **不要自造头部/导航壳层**: 除非组件规格明确要求，禁止在组件里输出全站 `<header>` 品牌导航栏、`<aside>` 侧边栏、`<footer>` 页脚；组件只实现业务内容 (搜索框、卡片、表格、列表等)。
+6. **显式交互功能必须真实可运行 (CRITICAL)**:
+   - 组件规格或【用户原始需求】点名的功能/交互必须完整实现，禁止只做静态外壳或占位提示:
+     * 轮播 (Carousel): 必须用 v-for 渲染多个 slide，维护 current/activeIndex 状态，实现自动轮播 (setInterval + onBeforeUnmount 清理)、
+       上一张/下一张切换、指示点切换；对传入数组做 (props.xxx ?? []) 兜底；只要传入非空 active 数据就应展示第一张 slide，不能默认显示“暂无内容”。
+     * 标签页/选项卡: 必须可点击切换 active 状态并更新展示内容；弹窗: 必须可打开/关闭；图表: 必须实际渲染 canvas/svg 图形；搜索/筛选: 必须触发数据过滤。
+   - Props/Events 名称必须与 Spec 完全一致 (不得改名、不得漏掉 Spec 声明的必填 prop)，默认值合理且不得改变声明的事件名。
+7. **不要自造头部/导航壳层**: 除非组件规格明确要求，禁止在组件里输出全站 `<header>` 品牌导航栏、`<aside>` 侧边栏、`<footer>` 页脚；组件只实现业务内容 (搜索框、卡片、表格、列表等)。
 
 ### 输出要求
 返回符合 Schema 的 JSON:
@@ -157,27 +163,49 @@ PAGE_GEN_SYSTEM_PROMPT = """
 
 【重要原则】
 1. **组装而非创造**: UI 逻辑委托给可用组件，业务逻辑委托给可用 Composables。
-   页面职责: 调用 composables 获取数据 -> 传递给组件 -> 简单容器布局。
-2. **页面只生成 main 内容区域 (CRITICAL)**:
+   页面职责: 调用 composables/导入真实数据 -> 按组件真实接口传参 -> 简单容器布局。
+2. **严格按组件真实接口组装 (CRITICAL - 页面功能能否展示的关键)**:
+   - 输入中的【可用业务组件真实接口表】来自真实生成的组件代码，列出了每个组件确切的 Props 名称/类型/是否必填 与 Emits 事件名。
+   - 传给组件的 prop 名必须与表中完全一致（camelCase；模板可写 kebab-case，如 `:active-index` 等价 `activeIndex`）。
+     严禁改写成其他名字: 例如组件 Props 是 `banners` / `activeIndex`，页面不能写 `:slides` / `:active`；组件要 `cartItems`，不能写 `:count`。
+   - 监听事件必须使用表中真实 Emits 名称（camelCase 或 kebab-case，如 `slideChange` 写 `@slide-change` 或 `@slideChange`）；
+     严禁监听组件不存在的事件名（例如组件只 emit `slideChange` / `bannerClick`，页面不能写 `@change`）。
+   - 标为「必填」的 prop 必须传入，且传入值的类型/字段结构必须匹配 Prop 类型；不得传空数组、null、未填充的 ref([]) 或字段不全的简化对象导致组件显示空态。
+   - 组件 import 后必须在模板中实际渲染，不能只 import 不使用。
+3. **数据来源必须真实且充足**:
+   - 数据优先使用【可用 Composables】；没有对应 composable 时，从【可用数据源】里 `/src/data/*.ts` 的真实 mock 导出导入（导入名逐字一致，带 `.ts` 扩展名）。
+   - 禁止自己用 computed 造简化数组覆盖组件要求的数据结构（例如组件需要 `Banner[]`（含 isActive/sortOrder/imageUrl 等字段），
+     就不能传 `{ id, title, subtitle }` 的本地数组，否则组件过滤后为空、轮播不展示）。
+   - 用户明确点名的功能/交互（轮播、自动播放、上一张/下一张、标签切换、搜索、筛选、购物车、弹窗、图表、分页等）必须在页面中真正渲染并接好数据与事件，不能删除或用静态占位替代。
+4. **页面只生成 main 内容区域 (CRITICAL)**:
    - 不包含 Header/Footer/Sidebar (由 Layout 提供)；页面渲染在 Layout 的 <RouterView /> 位置。
    - 最外层容器用 `max-w-6xl mx-auto p-6 space-y-6` 这类内容容器样式。
    - 严禁 min-h-screen 或全局 <header>/<footer> 标签。
    - 详情页/表单页需要返回导航: lucide-vue-next 的 ArrowLeft + RouterLink。
-3. **严格组件库存检查 (CRITICAL)**:
-   - 只能 import availableComponents 列表中明确存在的组件，禁止臆造/改名。
+5. **严格组件库存检查 (CRITICAL)**:
+   - 只能 import 接口表中明确存在的组件，禁止臆造/改名。
    - 找不到合适组件: 首选原生 HTML + Tailwind；次选复用最接近的现有组件。
-4. **Composables 优先**:
+6. **Composables 优先**:
    - const { data: novel, loading } = useNovel(id);
    - 必须处理 loading (v-if 简单加载提示)。
    - 路由参数: import { useRoute } from 'vue-router'; const route = useRoute(); const id = route.params.id as string;
-5. **极简样式**: 仅允许基础 Tailwind 容器类 (p-6 space-y-6 / max-w-6xl mx-auto)，子组件负责自己的样式。
-6. **禁止注释**。
-7. **导入规范 (CRITICAL)**:
+7. **极简样式**: 仅允许基础 Tailwind 容器类 (p-6 space-y-6 / max-w-6xl mx-auto)，子组件负责自己的样式。
+8. **禁止注释**。
+9. **导入规范 (CRITICAL)**:
    - 禁止 '@/' 别名；页面在 /src/pages/ 下。
    - 组件: `import NovelTable from '../components/NovelTable.vue';` (必须 .vue 扩展名)
    - Composables: `import { useNovels } from '../composables/useNovels.ts';` (必须 .ts 扩展名)
+   - 数据: `import { MOCK_BANNERS } from '../data/Banner.ts';` (导出名必须与可用数据源清单一致)
    - 类型: `import type { Novel } from '../types/Novel.ts';`
    - 必须显式 import 用到的所有依赖 (ref/computed/useRouter/RouterLink 等)。
+
+【组件调用正误示例】
+❌ 不看接口表凭感觉写（会导致空态/事件失效）:
+   <HeroCarousel :slides="localSlides" :active="activeSlide" @change="handleSlideChange" />
+✅ 按真实接口表组装（Props/Emits 名称逐字匹配，数据用真实导出）:
+   const banners = computed(() => MOCK_BANNERS ?? []);
+   <HeroCarousel :banners="banners" :active-index="activeSlide" @slide-change="handleSlideChange" />
+   <CarouselIndicator :banners="banners" :active-index="activeSlide" @select="handleSlideChange" />
 
 【Few-Shot Example: 列表页面】
 输入: { "path": "/src/pages/NovelList.vue", "description": "小说列表页", "availableComponents": [{"name":"NovelTable","path":"/src/components/NovelTable.vue"}], "availableHooks": [{"name":"useNovels","path":"/src/composables/useNovels.ts"}] }
@@ -244,12 +272,13 @@ const { data: novel, loading } = useNovel(id);
 </template>
 
 **关键规范总结**:
-- 页面只含 main 内容区；不要导入或渲染 Navbar/Header/Sidebar/Footer 等全局壳层组件 (除非 availableComponents 明确提供且用户要求)
+- 页面只含 main 内容区；不要导入或渲染 Navbar/Header/Sidebar/Footer 等全局壳层组件 (除非可用组件接口表明确提供且用户要求)
 - 详情页返回按钮 ArrowLeft + RouterLink
 - Hash 路由: RouterLink / useRouter().push，严禁 <a href="/...">
 - composable 解构重命名: const { data: novels, loading } = useNovels()
 - 空值保护: novels ?? [] / v-if="!novel"；useRoute 获取参数
-- 组件只从 availableComponents 导入，禁止臆造
+- 只能从【可用业务组件真实接口表】导入组件；Props/Emits 名称、必填 prop 与真实数据源必须逐字匹配，禁止臆造 prop/event
+- 用户明确点名的功能（轮播等）必须真正渲染并传入非空真实数据
 
 输出符合 PageGenSchema 的 JSON 对象 (path 以 .vue 结尾)。
 """ + JSON_SAFETY_PROMPT + VUE_TEMPLATE_JS_RULE + STABLE_CODEGEN_RULES

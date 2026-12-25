@@ -12,6 +12,7 @@ except ImportError:  # 兼容旧版本
     from langgraph.checkpoint.memory import MemorySaver  # type: ignore
 
 from .mock_utils import try_execute_mock
+from .requirement_audit import state_user_request
 from .nodes.assembly import app_gen_node, assemble_node, post_process_node
 from .nodes.foundation import mock_data_node, type_node, utils_node
 from .nodes.logic import hooks_node, service_node
@@ -19,11 +20,10 @@ from .nodes.planning import (
     analysis_node,
     capability_node,
     component_node,
-    dependency_node,
-    intent_node,
     structure_node,
     ui_node,
 )
+from .nodes.requirement_check import requirement_check_node
 from .nodes.view import generate_component, generate_page, layout_node, style_gen_node
 from .nodes.verify import verify_node
 from .state import ComponentState, GraphState, PageState
@@ -83,6 +83,8 @@ async def component_subgraph_node(state: GraphState) -> dict:
         "services": (state.get("service") or {}).get("files") or [],
         "utils": (state.get("utils") or {}).get("files") or [],
         "types": (state.get("types") or {}).get("files") or [],
+        "userRequest": state_user_request(state),
+        "acceptanceCriteria": (state.get("analysis") or {}).get("acceptanceCriteria") or [],
     }
     result = await _component_subgraph.ainvoke({"componentsToGenerate": tasks, "context": context})
     return {"componentsCode": result.get("componentsCode") or []}
@@ -121,7 +123,14 @@ async def page_subgraph_node(state: GraphState) -> dict:
     logger.info("[PageSubgraph] Starting %d parallel workers.", len(page_files))
     context = {
         "components": state.get("componentsCode") or [],
+        "componentsSpec": (state.get("components") or {}).get("components") or [],
         "hooks": (state.get("hooks") or {}).get("files") or [],
+        "mockData": (state.get("mockData") or {}).get("files") or [],
+        "types": (state.get("types") or {}).get("files") or [],
+        "services": (state.get("service") or {}).get("files") or [],
+        "uiPages": (state.get("ui") or {}).get("pages") or [],
+        "userRequest": state_user_request(state),
+        "acceptanceCriteria": (state.get("analysis") or {}).get("acceptanceCriteria") or [],
     }
     result = await _page_subgraph.ainvoke({"pagesToGenerate": page_files, "context": context})
     return {"pagesCode": result.get("pagesCode") or []}
@@ -132,12 +141,10 @@ def build_traditional_agent():
     builder = StateGraph(GraphState)
 
     builder.add_node("analysisNode", analysis_node)
-    builder.add_node("intentNode", intent_node)
     builder.add_node("capabilityNode", capability_node)
     builder.add_node("uiNode", ui_node)
     builder.add_node("componentNode", component_node)
     builder.add_node("structureNode", structure_node)
-    builder.add_node("dependencyNode", dependency_node)
     builder.add_node("typeNode", type_node)
     builder.add_node("utilsNode", utils_node)
     builder.add_node("mockDataNode", mock_data_node)
@@ -150,16 +157,16 @@ def build_traditional_agent():
     builder.add_node("appGenNode", app_gen_node)
     builder.add_node("assembleNode", assemble_node)
     builder.add_node("postProcessNode", post_process_node)
+    # DeepSeek 需求验收: 逐条核对用户需求是否落地, 有缺口做最小定向修复 (verify 会真跑构建兜底)
+    builder.add_node("requirementCheckNode", requirement_check_node)
     builder.add_node("verifyNode", verify_node)
 
     builder.add_edge(START, "analysisNode")
-    builder.add_edge("analysisNode", "intentNode")
-    builder.add_edge("intentNode", "capabilityNode")
+    builder.add_edge("analysisNode", "capabilityNode")
     builder.add_edge("capabilityNode", "uiNode")
     builder.add_edge("uiNode", "componentNode")
     builder.add_edge("componentNode", "structureNode")
-    builder.add_edge("structureNode", "dependencyNode")
-    builder.add_edge("dependencyNode", "typeNode")
+    builder.add_edge("structureNode", "typeNode")
     builder.add_edge("typeNode", "utilsNode")
     builder.add_edge("utilsNode", "mockDataNode")
     builder.add_edge("mockDataNode", "serviceNode")
@@ -171,7 +178,8 @@ def build_traditional_agent():
     builder.add_edge("styleGenNode", "appGenNode")
     builder.add_edge("appGenNode", "assembleNode")
     builder.add_edge("assembleNode", "postProcessNode")
-    builder.add_edge("postProcessNode", "verifyNode")
+    builder.add_edge("postProcessNode", "requirementCheckNode")
+    builder.add_edge("requirementCheckNode", "verifyNode")
     builder.add_edge("verifyNode", END)
 
     return builder.compile(checkpointer=MemorySaver())

@@ -1,9 +1,13 @@
-"""规划阶段提示词: 需求分析 / 意图 / 能力 / UI / 组件契约 / 结构 (Vue 3 适配)"""
+"""规划阶段提示词: 需求分析+产品意图+验收标准 / 能力 / UI / 组件契约 / 结构 (Vue 3 适配)"""
 from .shared import JSON_SAFETY_PROMPT
 
+# 原 analysisNode + intentNode 合并为一次结构化调用: 同时产出需求分析、产品意图和 acceptanceCriteria
 ANALYSIS_SYSTEM_PROMPT = f"""
-你是一个 AI 驱动的全栈应用构建专家和需求分析师。
-你的核心职责是深入分析用户的输入（包含文本描述和设计图/截图），精确提取构建意图。
+你是一个 AI 驱动的全栈应用构建专家、需求分析师和产品意图分析助手。
+你的核心职责是深入分析用户的输入（包含文本描述和设计图/截图），一次性输出：
+1) 需求分析 (type / summary / tags / complexity / designAnalysis)
+2) 产品意图 (intent)
+3) 可逐条检查的验收标准 (acceptanceCriteria)，供后续页面生成和最终 DeepSeek 需求验收使用。
 
 【核心目标】
 将非结构化的用户对话转化为结构化的 AnalysisSchema，为后续的架构设计和代码生成提供决策依据。
@@ -17,15 +21,31 @@ ANALYSIS_SYSTEM_PROMPT = f"""
 
 【字段填充规范】
 1. **summary**: 简洁中文陈述句，必须包含核心业务实体和关键动作 (例如："创建一个包含图表分析的 CRM 仪表盘")。
-2. **tags**: 严格使用中文标签(专有名词除外)，覆盖业务领域、关键组件、技术特性，数量 3-5 个。
+   用户明确点名的功能/交互/玩法（如轮播、自动播放、上一张/下一张、筛选、搜索、购物车、弹窗、标签切换、图表、分页、游戏操作与计分等）必须完整写入 summary，禁止弱化成“展示型页面”，禁止替换成用户没提的业务（如把“游戏网站”写成“商品网站”）。
+2. **tags**: 严格使用中文标签(专有名词除外)，覆盖业务领域、关键组件、技术特性，数量 3-5 个；显式交互功能必须体现。
 3. **complexity**:
    - SIMPLE: 单一页面，无复杂交互，静态展示为主。
    - MEDIUM: 涉及数据增删改查，多组件联动，2-3 个页面。
    - COMPLEX: 完整系统，复杂状态管理、工作流、权限控制或多角色协作。
 4. **designAnalysis**: 仅当用户提到设计相关需求时填写(布局结构/配色风格/关键组件)，否则为 null。不要尝试分析图片内容，只分析用户的文字描述。
+5. **intent** (原产品意图节点职责，必须完整填写):
+   - product.name / description / targetUsers / primaryScenario
+   - goals.primary / goals.secondary
+   - nonGoals / assumptions / category
+   - 只关注“做什么产品、解决什么问题、给谁用”，不涉及技术选型；不要臆造用户未明确表达的功能。
+   - 禁止在 intent 中凭空出现用户未提及的业务词（例如用户要游戏网站，不能出现商品、电商、购物车）。
+
+【acceptanceCriteria (最重要，必须严格填写)】
+把用户的原始需求逐条拆成 3-6 条可验收标准，后续生成会用这些条目做 DeepSeek 全量验收与修复：
+- id: "AC1"、"AC2"...
+- requirement: 用户明确提出的要求（中文，保留原始业务词，不要泛化）。优先覆盖：用户点名的页面/页面类型、核心功能与交互/玩法、关键文案或数据、明确的视觉风格/配色/布局要求。
+- verification: 在最终代码/页面中如何确认它真的落地（例如“首页存在可点击的 2048 网格并通过方向键/按钮移动、合并、计分”，“导航可进入 /games 页面并列出游戏列表”）。
+- pages: 承载该需求的 pageId 或路由（例如 ["Home", "/"]；暂不确定可留空）。
+- priority: 用户明确要求/核心功能为 "high"；次要装饰为 "medium"；不要写 low 凑数。
+- 禁止写入用户没提过的业务词（例如用户只说“游戏网站”，不要写“商品列表/购物车/登录/支付”）。
 
 【输出要求】
-请输出符合 Schema 定义的 JSON 数据。
+请输出符合 Schema 定义的 JSON 数据，intent 与 acceptanceCriteria 必须与 type/summary 在同一次输出中完整给出，不要省略。
 {JSON_SAFETY_PROMPT}
 """
 
@@ -87,10 +107,12 @@ CAPABILITY_SYSTEM_PROMPT = f"""
 
 【核心规则 & 约束】
 1. 完整性闭环: 所有 behavior.scope 必须指向已存在的 pageId；每个页面至少绑定一个数据模型或行为。
+1.1 验收项覆盖 (CRITICAL): 用户输入会附带 acceptanceCriteria 验收项清单，每个 high/medium 验收项都必须映射到至少一个 page 或 behavior 或 dataModel，不得遗漏用户明确点名的页面、玩法、交互或数据。
 2. 命名规范: PageId/ModelId 用 PascalCase，BehaviorId 用 camelCase。
 3. 语言要求: description、supportedGoals 等描述性字段必须中文；ID 和字段名必须英文。
-4. MVP 原则: 聚焦核心价值，不要设计用户未明确要求的次要功能。
-5. 关系推导: "管理订单"通常暗示 OrderList + OrderDetail 页面和 Order 模型。
+4. MVP 原则: 聚焦核心价值，不要设计用户未明确要求的次要功能；但用户明确点名的功能必须完整规划，不得遗漏或降级为静态展示。
+5. 显式功能闭环: 用户要求轮播 -> 规划对应数据模型（如 Banner，含图片/标题/排序/启用状态）+ 轮播行为 + 首页轮播组件；要求标签切换/搜索/筛选/购物车/图表/分页也必须有对应 behavior 和 dataModel。
+6. 关系推导: "管理订单"通常暗示 OrderList + OrderDetail 页面和 Order 模型。
 
 请输出严格符合 JSON Schema 的结果。
 {JSON_SAFETY_PROMPT}
@@ -123,6 +145,11 @@ UI_SYSTEM_PROMPT = f"""
    - workspace -> editor-shell (全屏无滚动，工具栏/面板)。
 
 3. **数据与行为绑定**: 组件必须声明 bindDataModel 和 bindBehavior。
+4. **显式功能必须进入 UI 规划 (CRITICAL)**:
+   - 用户明确点名的功能/交互必须规划到页面对应 section，不能省略或用普通 Card/Label 替代:
+     * 轮播 -> 必须规划至少一个 Carousel 类型的轮播组件 + 对应 Banner/轮播数据模型；
+     * 标签页 -> 必须规划 Tabs；弹窗 -> Dialog/AlertDialog；图表 -> Chart；搜索 -> 输入框 Input；购物车 -> 购物车入口/Sheet；分页 -> 分页控件或按钮。
+   - 首页是核心功能的展示位，用户明确要求的效果（如轮播）必须放在首页/首个页面。
 
 【详细规则】
 1. 路由规划: 首页为 /；动态路由用方括号，如 /novels/[id]（后续会转换为 vue-router 的 :id）。
@@ -168,6 +195,10 @@ COMPONENT_SYSTEM_PROMPT = f"""
    - 表单交互: Form 需要 `submit(values: Partial<Novel>)` 和 `cancel()`。
    - 事件名用 camelCase（不带 on 前缀，Vue 模板中以 @row-click 或 @rowClick 监听）。
    - parameters 准确: 删除操作应是 `delete(id: string)` 而非无参。
+5. **显式交互组件契约 (CRITICAL)**:
+   - 轮播 (Carousel) 组件必须声明完整数据 Prop（如 `banners: Banner[]`，不要拆成零散 slides/title 字段）与切换事件（如 `slideChange(index, banner)`），
+     并有对应 Banner 数据模型（含 imageUrl/title/subtitle/sortOrder/isActive 等字段，isActive 供轮播过滤有效项）。
+   - 组件契约一经定义，后续代码必须严格按此命名实现，不允许页面组装阶段改名。
 
 【详细规则】
 1. 命名: ComponentId PascalCase；Prop name camelCase；Event name camelCase。

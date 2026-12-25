@@ -2,28 +2,29 @@
 import { defineStore } from 'pinia';
 import { PHASE_INFO, getPhaseNodes } from '@/constants/chat';
 import type {
-  ChatMessage, FlowType, Phase, ProjectVersion, ThoughtItem, VersionChanges,
+  ChatMessage, ConversationRecord, FlowType, Phase, ProjectVersion, ThoughtItem, VersionChanges,
 } from '@/types';
 
-const PROJECT_ID_KEY = 'figma-make-project-id';
+const TITLE_MAX_LENGTH = 30;
 
-function loadProjectId(): string {
-  const saved = localStorage.getItem(PROJECT_ID_KEY);
-  if (saved) return saved;
-  const id = `project-${Date.now()}`;
-  localStorage.setItem(PROJECT_ID_KEY, id);
-  return id;
+/** 每次页面加载 / 新建对话 / 删除项目都生成全新的对话 ID (浏览器刷新 = 新建对话) */
+function newConversationId(): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `conv-${Date.now()}-${rand}`;
 }
 
 export const useChatStore = defineStore('chat', {
   state: () => ({
-    currentProjectId: loadProjectId(),
+    currentProjectId: newConversationId(),
     projectName: '未命名项目',
+    conversationTitle: '新对话',
     currentVersion: 0,
     versions: [] as ProjectVersion[],
     currentFlow: null as FlowType | null,
     messages: [] as ChatMessage[],
     messageThoughts: {} as Record<string, ThoughtItem[]>,
+    /** 本轮新到达、需要用流式打字效果展示的 AI 回复消息 id */
+    typingMessageIds: [] as string[],
     isLoading: false,
     phaseCompletion: {} as Record<string, { completed: number; total: number }>,
   }),
@@ -34,21 +35,52 @@ export const useChatStore = defineStore('chat', {
     },
 
     createNewProject(name?: string) {
-      const id = `project-${Date.now()}`;
-      localStorage.setItem(PROJECT_ID_KEY, id);
-      this.currentProjectId = id;
+      // 注意: 不再写 localStorage, 刷新页面就会生成新 ID -> 相当于新建对话
+      this.currentProjectId = newConversationId();
       this.projectName = name ?? '未命名项目';
+      this.conversationTitle = '新对话';
       this.currentVersion = 0;
       this.versions = [];
       this.messages = [];
       this.messageThoughts = {};
+      this.typingMessageIds = [];
       this.phaseCompletion = {};
       this.currentFlow = null;
+    },
+
+    /** 载入一条历史对话: 恢复消息、思维链、版本记录, 并沿用原对话 ID (继续修改时能命中项目记忆/线程) */
+    loadConversation(record: ConversationRecord) {
+      this.currentProjectId = record.projectId || record.id;
+      this.conversationTitle = record.title || '新对话';
+      this.projectName = record.projectName || '未命名项目';
+      this.currentVersion = record.currentVersion || 0;
+      this.versions = record.versions || [];
+      this.messages = record.messages || [];
+      this.messageThoughts = record.messageThoughts || {};
+      this.typingMessageIds = [];
+      this.phaseCompletion = {};
+      this.currentFlow = record.currentFlow ?? null;
+    },
+
+    /** 用第一条用户消息生成对话标题 */
+    deriveConversationTitle(): string {
+      const firstUser = this.messages.find((m) => m.role === 'user');
+      if (firstUser) {
+        const text = (firstUser.content || '').trim().replace(/\s+/g, ' ');
+        if (text) {
+          return text.length > TITLE_MAX_LENGTH
+            ? `${text.slice(0, TITLE_MAX_LENGTH)}…`
+            : text;
+        }
+        if (firstUser.attachments?.length) return '设计稿生成';
+      }
+      return '新对话';
     },
 
     resetProject() {
       this.messages = [];
       this.messageThoughts = {};
+      this.typingMessageIds = [];
       this.phaseCompletion = {};
       this.currentVersion = 0;
       this.versions = [];
@@ -98,9 +130,18 @@ export const useChatStore = defineStore('chat', {
       this.messages.push(message);
     },
 
-    setMessageContent(messageId: string, content: string) {
+    setMessageContent(messageId: string, content: string, animate = false) {
       const message = this.messages.find((m) => m.id === messageId);
-      if (message) message.content = content;
+      if (!message) return;
+      const changed = message.content !== content;
+      message.content = content;
+      if (animate && content && changed && !this.typingMessageIds.includes(messageId)) {
+        this.typingMessageIds.push(messageId);
+      }
+    },
+
+    finishTyping(messageId: string) {
+      this.typingMessageIds = this.typingMessageIds.filter((id) => id !== messageId);
     },
 
     setLoading(loading: boolean) {

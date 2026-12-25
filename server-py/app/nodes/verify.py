@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 
+from ..requirement_audit import state_user_request
 from ..runtime_verifier import verify_and_fix
 
 logger = logging.getLogger("server.verify")
@@ -33,7 +34,15 @@ async def verify_node(state: dict) -> dict:
         }}
 
     async with _VERIFY_LOCK:
-        summary, updated = await verify_and_fix(files)
+        # 对话式改代码 (editIntent/baseFiles) 只允许改用户点名部分, 不做额外契约重构;
+        # 设计稿还原流程也不额外改页面结构; 标准生成流程开启接口/显式功能自检。
+        is_edit_flow = "editIntent" in state or "baseFiles" in state
+        is_design_flow = bool(state.get("designIR") or state.get("designParse"))
+        summary, updated = await verify_and_fix(
+            files,
+            user_request=state_user_request(state),
+            enable_feature_audit=not (is_edit_flow or is_design_flow),
+        )
 
     result: dict = {"verify": summary}
     if summary.get("fixedFiles"):

@@ -3,17 +3,21 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { storeToRefs } from 'pinia';
 import {
-  Eye, Code2, Settings, LogOut, Sparkles, Trash2, Maximize2, Minimize2,
+  Eye, Code2, Settings, LogOut, Sparkles, Trash2, Maximize2, Minimize2, Menu,
 } from 'lucide-vue-next';
 import { useSandpackStore } from '@/stores/sandpack';
 import { useChatStore } from '@/stores/chat';
+import { useHistoryStore } from '@/stores/history';
 import { useProject } from '@/composables/useProject';
 import ChatPanel from '@/components/ChatPanel.vue';
 import ChatAvatar from '@/components/ChatAvatar.vue';
 import PreviewPanel from '@/components/PreviewPanel.vue';
+import HistoryDrawer from '@/components/HistoryDrawer.vue';
+import AppSidebar from '@/components/AppSidebar.vue';
 
 const sandpackStore = useSandpackStore();
 const chatStore = useChatStore();
+const historyStore = useHistoryStore();
 const { deleteCurrentProject } = useProject();
 const { viewMode, generatedFiles } = storeToRefs(sandpackStore);
 const { versions, messages, isLoading } = storeToRefs(chatStore);
@@ -21,6 +25,13 @@ const { versions, messages, isLoading } = storeToRefs(chatStore);
 const layoutMode = ref<'split' | 'preview-only'>('split');
 const showPreviewOnly = () => (layoutMode.value = 'preview-only');
 const showSplit = () => (layoutMode.value = 'split');
+
+// 左侧边栏 (由左上角「三」按钮控制展开/收起)
+const sidebarOpen = ref(false);
+function toggleSidebar() {
+  if (!sidebarOpen.value) historyStore.closeDrawer();
+  sidebarOpen.value = !sidebarOpen.value;
+}
 
 // 当前是否存在可删除的项目内容 (生成的文件 / 版本 / 对话)
 const hasProject = computed(() => {
@@ -60,6 +71,17 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleClickOutsi
     <!-- 顶部 Header -->
     <header class="relative flex h-14 shrink-0 items-center justify-between border-b border-gray-200 bg-white px-4">
       <div class="flex items-center gap-3">
+        <button
+          type="button"
+          data-testid="sidebar-toggle"
+          class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900"
+          title="展开侧边栏"
+          aria-label="展开侧边栏"
+          :aria-expanded="sidebarOpen"
+          @click="toggleSidebar"
+        >
+          <Menu :size="20" />
+        </button>
         <div class="flex items-center gap-2 font-semibold text-gray-900">
           <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-100">
             <Sparkles :size="18" class="text-indigo-600" />
@@ -175,6 +197,12 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleClickOutsi
         </PreviewPanel>
       </div>
     </main>
+
+    <!-- 左侧边栏 (由左上角「三」按钮控制) -->
+    <AppSidebar :open="sidebarOpen" @close="sidebarOpen = false" />
+
+    <!-- 历史对话抽屉 (由聊天框上方的「历史对话」按钮控制弹出) -->
+    <HistoryDrawer />
 
     <!-- 删除确认弹窗 -->
     <Teleport to="body">

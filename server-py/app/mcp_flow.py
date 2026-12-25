@@ -1,7 +1,7 @@
 """MCP 工作流 (独立于 Traditional 主图)
-设计稿图片 -> 社区 code design MCP (one-shot-ui) 解析 -> DeepSeek 规划 -> DeepSeek 并行生成 Vue3 代码 -> 组装
+设计稿图片 -> DeepSeek Flash 识图解析 (布局/颜色/文字) -> DeepSeek 规划 -> DeepSeek 并行生成 Vue3 代码 -> 组装
 
-节点: designParseNode -> codePlanNode -> codeGenNode -> assembleNode -> postProcessNode
+节点: designParseNode -> codePlanNode -> codeGenNode -> assembleNode -> postProcessNode -> verifyNode
 """
 import asyncio
 import json
@@ -30,13 +30,13 @@ from .layout_builder import (
     sanitize_component_name,
 )
 from .llm import get_deepseek_model, get_structured_model
-from .mcp_client import parse_design
+from .llm_design_parser import parse_design_with_vision
 from .nodes.assembly import assemble_node, post_process_node
 from .nodes.verify import verify_node
 from .normalizer import normalize_code_content, strip_markdown_fences
 from .prompts.mcp_flow import CODE_GEN_SYSTEM_PROMPT, CODE_PLAN_SYSTEM_PROMPT
 from .retry import with_retry
-from .vision_analyzer import analyze_vision, apply_vision, vision_summary
+from .vision_analyzer import vision_summary
 
 logger = logging.getLogger("server.mcp_flow")
 
@@ -111,7 +111,18 @@ def _group_rows(cards: list[dict], tol: int = 10) -> list[list[dict]]:
 
 
 def _card_inner_desc(card: dict) -> str:
-    """卡片内部骨架的一行式描述 (来自像素: 色块 bbox + 文本行带)"""
+    """卡片内部骨架描述: 新链路直接给出 DeepSeek Flash 视觉解析的卡片规范; 旧像素蓝图保留原逻辑"""
+    spec = card.get("spec")
+    if isinstance(spec, dict) and spec:
+        useful = {
+            k: spec.get(k)
+            for k in ("kind", "layout", "title", "padding", "borderRadius", "colors",
+                      "metrics", "chart", "table", "list", "elements", "notes")
+            if spec.get(k)
+        }
+        return ("DeepSeek Flash 视觉解析卡片规范 (必须严格按此还原内部布局/文字/颜色/字号/图表数据, "
+                "elements 的 x/y/w/h 为相对卡片左上角的 0~1 比例): "
+                + json.dumps(useful, ensure_ascii=False))
     layout = card.get("layout")
     sw = card.get("swatches") or []
     bands = card.get("bands") or []
@@ -362,6 +373,8 @@ def _layout_brief(blueprint: dict) -> str:
     sidebar = blueprint.get("sidebar") or {}
     topbar = blueprint.get("topbar") or {}
     cards = blueprint.get("cards") or []
+    header = blueprint.get("header") if isinstance(blueprint.get("header"), dict) else None
+    has_header = bool(header and (header.get("title") or header.get("subtitle") or header.get("buttons")))
     page_bg = (blueprint.get("page") or {}).get("bg")
     total_w = canvas.get("width") or 0
     total_h = canvas.get("height") or 0
@@ -369,10 +382,14 @@ def _layout_brief(blueprint: dict) -> str:
     main_x = content.get("x") or 0
     top_h = topbar.get("height") or 0
     rows = _group_rows(cards) if cards else []
+    sidebar_meta = blueprint.get("sidebarMeta") or {}
 
-    left = min((c["x"] for c in cards), default=main_x) - main_x
-    right = main_x + main_w - max((c["x"] + c["w"] for c in cards), default=main_x + main_w)
-    pad_top = max(0, min((c["y"] for c in cards), default=top_h) - top_h)
+    bounds = list(cards)
+    if has_header:
+        bounds.append(header)
+    left = min((c["x"] for c in bounds), default=main_x) - main_x
+    right = main_x + main_w - max((c["x"] + c["w"] for c in bounds), default=main_x + main_w)
+    pad_top = max(0, min((c["y"] for c in bounds), default=top_h) - top_h)
     pad_bottom = total_h - max((c["y"] + c["h"] for c in cards), default=total_h)
 
     header_bands = blueprint.get("headerBands") or []
@@ -390,6 +407,40 @@ def _layout_brief(blueprint: dict) -> str:
         f"    <content flex-col pl-[{left}px] pr-[{right}px] pt-[{pad_top}px] pb-[{pad_bottom}px]>"
     )
     prev_bottom = None
+    if has_header:
+        hx = int(header.get("x") or 0) - main_x
+        hy = int(header.get("y") or 0) - top_h
+        hw = int(header.get("w") or 0)
+        hh = int(header.get("h") or 0)
+        code.append(
+            f"      <PageHeader x'={hx} y'={hy} w-[{hw}px] h-[{hh}px] flex justify-between>"
+        )
+        code.append(
+            f"        <left> 主标题「{header.get('title') or ''}」字号{header.get('titleSize')}px "
+            f"颜色{header.get('titleColor')} + 副标题「{header.get('subtitle') or ''}」字号{header.get('subtitleSize')}px "
+            f"颜色{header.get('subtitleColor')} </left>"
+        )
+        btns = header.get("buttons") or []
+        if btns:
+            sorted_btns = sorted(btns, key=lambda b: int(b.get("x") or 0))
+            gaps = [
+                int(sorted_btns[i + 1].get("x") or 0) - (int(sorted_btns[i].get("x") or 0) + int(sorted_btns[i].get("w") or 0))
+                for i in range(len(sorted_btns) - 1)
+            ]
+            btn_gap = max(0, min(gaps)) if gaps else 12
+            code.append(f"        <right flex gap-[{btn_gap}px]>")
+            for btn in sorted_btns:
+                role = "主操作" if btn.get("primary") else "次要操作"
+                code.append(
+                    f"          {role}按钮「{btn.get('text') or ''}」 w-[{int(btn.get('w') or 0)}px] "
+                    f"h-[{int(btn.get('h') or 0)}px] bg-[{btn.get('background')}] text-[{btn.get('textColor')}] "
+                    f"border-[{btn.get('borderColor') or '无'}] rounded-[{int(btn.get('borderRadius') or 12)}px] "
+                    f"icon={btn.get('icon') or '无'}"
+                )
+            code.append("        </right>")
+        code.append("      </PageHeader>")
+        prev_bottom = int(header.get("y") or 0) + int(header.get("h") or 0) - top_h
+
     skip_ids: set[str] = set()
     for bi, row in enumerate(rows, start=1):
         live = [c for c in row if c["id"] not in skip_ids]
@@ -398,8 +449,8 @@ def _layout_brief(blueprint: dict) -> str:
         row_y = live[0]["y"] - top_h
         row_h = max(c["h"] for c in live)
         mt = "" if prev_bottom is None else f" mt-[{max(0, row_y - prev_bottom)}px]"
-        # 该行是否有标题文字 (headerBands 与这一行 y 重叠)
-        row_bands = [
+        # 该行是否有标题文字 (旧像素蓝图: headerBands 与这一行 y 重叠; 新视觉蓝图: 页头已独立渲染)
+        row_bands = [] if has_header else [
             b for b in header_bands
             if row_y - 6 <= (b["y"] - top_h) <= row_y + row_h
         ]
@@ -498,6 +549,18 @@ def _layout_brief(blueprint: dict) -> str:
             inner = _card_inner_desc(card)
             if inner:
                 detail.append(f"      └ {card['id']} 内部骨架: {inner}")
+    if has_header:
+        detail.append(
+            f"  页头(DeepSeek 视觉解析): x'={int(header.get('x') or 0) - main_x}, y'={int(header.get('y') or 0) - top_h}, "
+            f"w={int(header.get('w') or 0)}px, h={int(header.get('h') or 0)}px, 标题字号{header.get('titleSize')}px "
+            f"颜色{header.get('titleColor')}, 副标题字号{header.get('subtitleSize')}px 颜色{header.get('subtitleColor')}"
+        )
+        for btn in header.get("buttons") or []:
+            detail.append(
+                f"    页头按钮「{btn.get('text') or ''}」 {int(btn.get('w') or 0)}×{int(btn.get('h') or 0)}px "
+                f"底色{btn.get('background')} 文字色{btn.get('textColor')} 边框{btn.get('borderColor') or '无'} "
+                f"圆角{btn.get('borderRadius')}px 图标{btn.get('icon')} {'(主操作)' if btn.get('primary') else '(次要操作)'}"
+            )
     if header_bands:
         detail.append("  标题区实测行带:")
         for b in header_bands:
@@ -539,8 +602,37 @@ def _layout_brief(blueprint: dict) -> str:
 
     # ---------- 3. 侧边栏内部 ----------
     sb_bands = blueprint.get("sidebarBands") or []
+    sidebar_meta = blueprint.get("sidebarMeta") or {}
     side: list[str] = []
-    if sb_bands:
+    if sidebar_meta and sidebar:
+        nav_meta = sidebar_meta.get("nav") or []
+        brand_meta = sidebar_meta.get("brand") or {}
+        up_meta = sidebar_meta.get("upgrade") or {}
+        side.append("")
+        side.append("【侧边栏内部 — DeepSeek Flash 视觉解析 (颜色/尺寸/文案必须严格照抄)】")
+        side.append(
+            f"  宽 {sidebar.get('width')}px 高 {total_h}px, 背景 {sidebar.get('bg')}, "
+            f"主文字色 {sidebar_meta.get('textColor')}, 次要文字色 {sidebar_meta.get('mutedTextColor')}, "
+            f"选中项背景 {sidebar_meta.get('activeBackground')}"
+        )
+        side.append(
+            f"  品牌区: 名称「{brand_meta.get('name') or ''}」 副标题「{brand_meta.get('tagline') or ''}」 "
+            f"图标 {brand_meta.get('logoIcon')} 底色 {brand_meta.get('logoBg')}"
+        )
+        side.append(
+            f"  导航菜单共 {len(nav_meta)} 项 (菜单数组长度必须严格等于 {len(nav_meta)}), "
+            f"项高 {sidebar_meta.get('navItemHeight')}px, 项间距 {sidebar_meta.get('navGap')}px, 自上而下: "
+            + " / ".join(
+                f"{n.get('label')}{'(选中)' if n.get('selected') else ''}[{n.get('icon')}]" for n in nav_meta
+            )
+        )
+        if up_meta.get("present"):
+            side.append(
+                f"  底部升级卡片: 标题「{up_meta.get('title') or ''}」 描述「{up_meta.get('desc') or ''}」 "
+                f"按钮「{up_meta.get('cta') or ''}」 背景 {up_meta.get('background')} 强调色 {up_meta.get('accentColor') or accent}"
+            )
+        side.append("  → 纵向三段式: 顶部品牌区 / 中部导航列表 / 底部升级卡片压到底 (mt-auto)。")
+    elif sb_bands:
         sb_width = sidebar.get("width") or 1
         side.append("")
         side.append("【侧边栏内部 — 深底浅字逐行测量, 坐标相对侧边栏左上角】")
@@ -580,27 +672,25 @@ def _layout_brief(blueprint: dict) -> str:
     return "\n".join(code) + "\n".join(detail) + "\n".join(side)
 
 
-# ==================== 节点 1: MCP 设计稿解析 ====================
+# ==================== 节点 1: DeepSeek Flash 视觉设计稿解析 ====================
 async def design_parse_node(state: McpState) -> dict:
-    logger.info("--- [MCP Flow] Design Parse Start ---")
-    ir = await parse_design(state.get("imagePaths") or [])
-    blueprint = ir.get("blueprint") or {}
-    # 语义层: 像素只能测出"哪有一块什么颜色", 文字交给 DeepSeek flash 看图逐字读取
+    logger.info("--- [MCP Flow] Design Parse Start (DeepSeek Flash Vision) ---")
     image_paths = state.get("imagePaths") or []
-    vision: dict = {}
-    if image_paths and blueprint:
-        vision = await analyze_vision(image_paths[0], blueprint)
-        apply_vision(blueprint, vision)
-    ir["blueprint"] = blueprint
-    ir["vision"] = vision
+    user_request = state.get("textPrompt") or ""
+    # 布局、颜色、文字全部交给 DeepSeek Flash 识图解析, 不再调用 one-shot-ui MCP / 本地像素测量
+    ir = await parse_design_with_vision(image_paths, user_request)
+    blueprint = ir.get("blueprint") or {}
+    vision = ir.get("vision") or {}
     ir["layoutBrief"] = _layout_brief(blueprint)
+    design_spec = ir.get("designSpec") or {}
     summary = {
-        "source": "one-shot-ui MCP + 确定性像素解析" + (" + DeepSeek 视觉" if vision else ""),
+        "source": blueprint.get("source") or f"DeepSeek Flash 视觉设计稿解析 ({ir.get('model')})",
+        "model": ir.get("model"),
         "image": ir.get("canvas"),
         "regionCount": len(ir.get("regions") or []),
         "textCount": len(ir.get("ocrTexts") or []),
-        "palette": [c["hex"] for c in (blueprint.get("palette") or ir.get("palette") or [])[:6]],
-        "layout": (ir.get("layoutStrategy") or {}).get("type"),
+        "palette": [c["hex"] for c in (blueprint.get("palette") or ir.get("palette") or [])[:8]],
+        "layout": (design_spec.get("layout") or {}).get("type"),
         "cards": len(blueprint.get("cards") or []),
         "canvasSize": f"{(blueprint.get('canvas') or {}).get('width')}×{(blueprint.get('canvas') or {}).get('height')}",
         "pageBg": (blueprint.get("page") or {}).get("bg"),
@@ -610,10 +700,10 @@ async def design_parse_node(state: McpState) -> dict:
         "vision": vision_summary(vision),
     }
     logger.info(
-        "✅ [MCP Flow] 解析完成: %s 画布=%s 页面底=%s 侧边栏=%spx 顶栏=%spx 卡片=%d 强调色=%s 视觉=%s",
+        "✅ [MCP Flow] DeepSeek Flash 解析完成: %s 画布=%s 页面底=%s 侧边栏=%spx 顶栏=%spx 卡片=%d 强调色=%s 标题=%s",
         summary["image"], summary["canvasSize"], summary["pageBg"], summary["sidebar"],
         summary["topbar"], summary["cards"], summary["accent"],
-        (summary["vision"].get("pageTitle") or "-") if vision else "关闭",
+        (summary["vision"].get("pageTitle") or "-"),
     )
     return {"designIR": ir, "designParse": summary}
 
@@ -625,16 +715,24 @@ async def code_plan_node(state: McpState) -> dict:
     ir_json = _compact_ir(design_ir)
     layout_brief = design_ir.get("layoutBrief") or ""
     blueprint = design_ir.get("blueprint") or {}
-    nav_count, _item_h, _gap = detect_nav(blueprint)
+    sidebar_meta = blueprint.get("sidebarMeta") or {}
+    if sidebar_meta and sidebar_meta.get("nav"):
+        nav_count = len(sidebar_meta.get("nav") or [])
+    else:
+        nav_count, _item_h, _gap = detect_nav(blueprint)
     cards = blueprint.get("cards") or []
     top_h = _px((blueprint.get("topbar") or {}).get("height"))
-    header_bands = blueprint.get("headerBands") or []
-    button_count = 0
-    for row in _group_rows(cards) if cards else []:
-        row_y = row[0]["y"] - top_h
-        if any(row_y - 6 <= (b["y"] - top_h) <= row_y + max(c["h"] for c in row) for b in header_bands):
-            button_count = len(row)
-            break
+    header_spec = blueprint.get("header") if isinstance(blueprint.get("header"), dict) else None
+    if header_spec and (header_spec.get("title") or header_spec.get("subtitle") or header_spec.get("buttons")):
+        button_count = len(header_spec.get("buttons") or [])
+    else:
+        header_bands = blueprint.get("headerBands") or []
+        button_count = 0
+        for row in _group_rows(cards) if cards else []:
+            row_y = row[0]["y"] - top_h
+            if any(row_y - 6 <= (b["y"] - top_h) <= row_y + max(c["h"] for c in row) for b in header_bands):
+                button_count = len(row)
+                break
     card_id_list = " / ".join(c["id"] for c in cards) or "无"
     human_prompt = f"""【用户需求】
 {state.get("textPrompt") or "精准还原设计稿"}
@@ -741,9 +839,37 @@ body {{
 
 
 def _compact_ir(ir: dict) -> str:
-    """给生成模型看的精简 IR: 去掉 regions/implementationPlan 等噪声, 只留可用的颜色/字号/文本
-    (原始 IR 有 30 个 OCR 级 region 和一堆像素统计, 会把布局骨架淹掉)
-    """
+    """给生成模型看的精简设计规范: DeepSeek Flash 视觉解析链路直接输出大模型解析结果"""
+    if ir.get("designSpec"):
+        spec = ir.get("designSpec") or {}
+        layout_spec = spec.get("layout") or {}
+        payload = {
+            "source": ir.get("source"),
+            "model": ir.get("model"),
+            "canvas": ir.get("canvas"),
+            "page": spec.get("page"),
+            "palette": (spec.get("palette") or [])[:10],
+            "typography": spec.get("typography"),
+            "layout": {
+                "type": layout_spec.get("type"),
+                "sidebar": layout_spec.get("sidebar"),
+                "topbar": layout_spec.get("topbar"),
+                "header": layout_spec.get("header"),
+                "content": layout_spec.get("content"),
+            },
+            "cards": [
+                {
+                    "id": c.get("id"), "kind": c.get("kind"), "title": c.get("title"),
+                    "x": c.get("x"), "y": c.get("y"), "w": c.get("w"), "h": c.get("h"),
+                    "background": c.get("background"), "borderRadius": c.get("borderRadius"),
+                    "colors": [x.get("hex") for x in (c.get("colors") or []) if isinstance(x, dict)],
+                }
+                for c in (spec.get("cards") or [])
+            ],
+            "note": "以上布局/颜色/文字均由 DeepSeek Flash 识图解析, 是唯一权威设计规范: 尺寸与 hex 必须照抄",
+        }
+        return json.dumps(payload, ensure_ascii=False)
+    # 兼容旧像素蓝图 (仅旧缓存/测试使用)
     bp = ir.get("blueprint") or {}
     vis = ir.get("vision") or {}
     ocr = [t for t in (ir.get("ocrTexts") or []) if (t.get("text") or "").strip()]
@@ -816,7 +942,13 @@ def _enforce_root_size(code: str, w: int, h: int) -> tuple[str, bool]:
 
 
 def _card_pad(card: dict, default: int = 24) -> int:
-    """卡片内边距的像素实测值: 左侧色块或最靠左的文字行起点"""
+    """卡片内边距: 优先用 DeepSeek 视觉解析值, 旧蓝图退回像素实测"""
+    direct = _px(card.get("padding"))
+    if direct:
+        return direct
+    spec_pad = _px(((card.get("spec") or {}).get("padding")))
+    if spec_pad:
+        return spec_pad
     xs = [s["x"] for s in (card.get("swatches") or [])]
     xs += [b["x"] for b in (card.get("bands") or [])]
     xs = [x for x in xs if isinstance(x, (int, float)) and x > 0]
@@ -960,19 +1092,22 @@ async def code_gen_node(state: McpState) -> dict:
         if card_id and comp in available:
             component_by_card[card_id] = comp
 
-    # 标题行里的卡片 = 页面壳渲染的两个按钮, 不能归属给内容组件。
-    # 一旦被归属, 该组件会以为按钮也是自己的, 根元素宽度变成 图表+按钮 之和(1214px),
-    # 在页面 flex 行里把右侧列整列挤出画布。
+    # 标题行里的卡片 = 页面壳渲染的按钮, 不能归属给内容组件。
+    # 新的 DeepSeek 视觉蓝图把页头按钮放在 blueprint.header, 不再占用 cards。
     all_cards = blueprint.get("cards") or []
-    top_h = _px((blueprint.get("topbar") or {}).get("height"))
-    header_bands = blueprint.get("headerBands") or []
-    button_ids: set[str] = set()
-    for row in _group_rows(all_cards) if all_cards else []:
-        row_y = row[0]["y"] - top_h
-        row_bottom = row_y + max(c["h"] for c in row)
-        if any(row_y - 6 <= (b["y"] - top_h) <= row_bottom for b in header_bands):
-            button_ids = {c["id"] for c in row}
-            break
+    header_spec = blueprint.get("header") if isinstance(blueprint.get("header"), dict) else None
+    if header_spec and (header_spec.get("title") or header_spec.get("subtitle") or header_spec.get("buttons")):
+        button_ids: set[str] = set()
+    else:
+        top_h = _px((blueprint.get("topbar") or {}).get("height"))
+        header_bands = blueprint.get("headerBands") or []
+        button_ids = set()
+        for row in _group_rows(all_cards) if all_cards else []:
+            row_y = row[0]["y"] - top_h
+            row_bottom = row_y + max(c["h"] for c in row)
+            if any(row_y - 6 <= (b["y"] - top_h) <= row_bottom for b in header_bands):
+                button_ids = {c["id"] for c in row}
+                break
     for cid in button_ids:
         component_by_card.pop(cid, None)
 

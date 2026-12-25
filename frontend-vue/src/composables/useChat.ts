@@ -3,9 +3,11 @@ import { storeToRefs } from 'pinia';
 import { useChatStore } from '@/stores/chat';
 import { useSandpackStore } from '@/stores/sandpack';
 import { streamChat } from '@/services/api';
+import { uuid } from '@/utils/uuid';
 import { useProject } from '@/composables/useProject';
-import { MCP_NEXT_STEP_MAP, EDIT_NEXT_STEP_MAP, NEXT_STEP_MAP, STEP_DEFINITIONS, getPhaseByNode, looksLikeNewBuild } from '@/constants/chat';
-import type { ChatMessage, MessageAttachment } from '@/types';
+import { saveCurrentConversation } from '@/composables/useConversations';
+import { MCP_NEXT_STEP_MAP, EDIT_NEXT_STEP_MAP, KNOWLEDGE_NEXT_STEP_MAP, NEXT_STEP_MAP, STEP_DEFINITIONS, getPhaseByNode, looksLikeNewBuild } from '@/constants/chat';
+import type { ChatMessage, KnowledgeSelection, MessageAttachment } from '@/types';
 
 function getThoughtDetails(
   type: string,
@@ -30,26 +32,34 @@ export function useChat() {
   const { deleteCurrentProject } = useProject();
   const { messages, isLoading } = storeToRefs(chatStore);
 
-  async function sendMessage(content: string, attachments?: MessageAttachment[]) {
+  async function sendMessage(
+    content: string,
+    attachments?: MessageAttachment[],
+    knowledge?: KnowledgeSelection[],
+  ) {
     if (chatStore.isLoading) return;
+
+    // 选中一个或多个知识库 -> 知识库问答工作流 (问题语义扩充 -> 向量化 -> 混合检索 -> TOP3 -> 整合回答)
+    // 该流程只回答问题, 不会修改/删除已有项目代码
+    const isKnowledgeFlow = (knowledge?.length ?? 0) > 0;
 
     // 版本管理: 判断创建还是编辑
     // 「重新创建一个… / 重新走流程」或上传新的设计稿 = 全新项目:
     // 之前项目的全部内容 (代码文件 / 版本记录 / 对话 / 项目记忆 / 上传图片) 全部删除, 从新项目开始
     const wantsNewBuild = looksLikeNewBuild(content);
-    const isMcpFlow = (attachments?.length ?? 0) > 0;
+    const isMcpFlow = !isKnowledgeFlow && (attachments?.length ?? 0) > 0;
     const isEditing = chatStore.messages.some((m) => m.role === 'assistant');
-    const startsNewProject = isEditing && (wantsNewBuild || isMcpFlow);
+    const startsNewProject = !isKnowledgeFlow && isEditing && (wantsNewBuild || isMcpFlow);
     const operation: 'create' | 'edit' = isEditing && !startsNewProject ? 'edit' : 'create';
     if (startsNewProject) {
       await deleteCurrentProject({ silent: true });
     }
-    const newVersion = chatStore.incrementVersion();
+    const newVersion = isKnowledgeFlow ? chatStore.currentVersion : chatStore.incrementVersion();
     const threadId = chatStore.getCurrentThreadId();
 
     // 1. 添加用户消息
     const userMessage: ChatMessage = {
-      id: crypto.randomUUID(),
+      id: uuid(),
       role: 'user',
       content,
       attachments,
@@ -67,21 +77,24 @@ export function useChat() {
     if (lastAssistantMsg) chatStore.archiveThoughts(lastAssistantMsg.id);
 
     // 创建 assistant 消息承载思维链
-    const assistantId = crypto.randomUUID();
+    const assistantId = uuid();
     chatStore.addMessage({ id: assistantId, role: 'assistant', content: '' });
 
-    // 带图片附件 -> MCP 工作流; 说要新建/重新创建 -> 从零跑标准流程;
+    // 带图片附件 -> MCP 工作流; 选中知识库 -> 知识库问答; 说要新建/重新创建 -> 从零跑标准流程;
     // 已有代码且是普通描述 -> 对话式修改; 否则走传统全量生成
     const baseFiles = sandpackStore.generatedFiles;
-    const isEditFlow = !isMcpFlow
+    const isEditFlow = !isKnowledgeFlow
+      && !isMcpFlow
       && !wantsNewBuild
       && !!baseFiles
       && Object.keys(baseFiles).length > 0;
-    const nextStepMap = isMcpFlow
-      ? MCP_NEXT_STEP_MAP
-      : isEditFlow
-        ? EDIT_NEXT_STEP_MAP
-        : NEXT_STEP_MAP;
+    const nextStepMap = isKnowledgeFlow
+      ? KNOWLEDGE_NEXT_STEP_MAP
+      : isMcpFlow
+        ? MCP_NEXT_STEP_MAP
+        : isEditFlow
+          ? EDIT_NEXT_STEP_MAP
+          : NEXT_STEP_MAP;
     // 修改工作流要把当前代码带给后端, 它基于这些文件做增量修改
     const filesPayload = isEditFlow
       ? Object.fromEntries(Object.entries(baseFiles!).map(([path, file]) => [path, file.code]))
@@ -102,10 +115,16 @@ export function useChat() {
       return undefined;
     };
 
-    chatStore.setCurrentFlow(isMcpFlow ? 'mcp' : isEditFlow ? 'edit' : 'traditional');
+    chatStore.setCurrentFlow(isKnowledgeFlow ? 'knowledge' : isMcpFlow ? 'mcp' : isEditFlow ? 'edit' : 'traditional');
 
-    // 初始步骤 pending (带图片附件走 MCP 工作流)
-    const initialType = isMcpFlow ? 'designParse' : isEditFlow ? 'editIntent' : 'analysis';
+    // 初始步骤 pending (选中知识库 -> 知识库问答; 带图片附件 -> MCP 工作流)
+    const initialType = isKnowledgeFlow
+      ? 'kbExpand'
+      : isMcpFlow
+        ? 'designParse'
+        : isEditFlow
+          ? 'editIntent'
+          : 'analysis';
     const initialDetails = getThoughtDetails(initialType, 'pending');
     chatStore.addThought(assistantId, {
       key: initialType,
@@ -137,7 +156,8 @@ export function useChat() {
         // reply 事件: 助手在对话里的自然语言回复 (建议 / 修改说明)
         if (type === 'reply') {
           const reply = (data as { text?: string })?.text;
-          if (reply) chatStore.setMessageContent(assistantId, reply);
+          // 新到达的 AI 回复用流式打字效果逐字展示
+          if (reply) chatStore.setMessageContent(assistantId, reply, true);
           return;
         }
 
@@ -165,11 +185,12 @@ export function useChat() {
           }
         }
 
-        // intent / codePlan 事件: 更新项目名称
-        if (type === 'intent' || type === 'codePlan') {
-          const intentPayload = data as { product?: { name?: string } };
-          if (intentPayload?.product?.name) {
-            chatStore.updateProjectName(intentPayload.product.name);
+        // analysis / codePlan 事件: 更新项目名称 (原 intent 节点已合并进 analysis, 产品名在 analysis.intent.product.name)
+        if (type === 'analysis' || type === 'codePlan') {
+          const payload = data as { intent?: { product?: { name?: string } }; product?: { name?: string } };
+          const productName = payload?.intent?.product?.name || payload?.product?.name;
+          if (productName) {
+            chatStore.updateProjectName(productName);
           }
         }
 
@@ -183,7 +204,7 @@ export function useChat() {
         if (type === 'verify') {
           sandpackStore.requestRemount();
         }
-        const stepFailed = (type === 'verify' || type === 'selfCheck')
+        const stepFailed = (type === 'verify' || type === 'selfCheck' || type === 'requirementCheck')
           && (data as { ok?: boolean })?.ok === false;
         chatStore.updateThought(assistantId, type, {
           status: stepFailed ? 'error' : 'success',
@@ -223,7 +244,7 @@ export function useChat() {
             status: 'pending',
           });
         }
-      }, undefined, filesPayload);
+      }, undefined, filesPayload, knowledge);
     } catch (error) {
       chatStore.addThought(assistantId, {
         key: `error-${Date.now()}`,
@@ -234,6 +255,12 @@ export function useChat() {
     } finally {
       chatStore.setLoading(false);
       sandpackStore.setIsAssembling(false);
+      // 本轮对话结束: 把完整对话快照 (消息/思维链/版本/代码) 保存到后端历史
+      try {
+        await saveCurrentConversation();
+      } catch (saveError) {
+        console.warn('保存对话历史失败:', saveError);
+      }
     }
   }
 

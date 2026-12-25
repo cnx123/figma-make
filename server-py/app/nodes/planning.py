@@ -1,22 +1,25 @@
-"""规划阶段节点: analysis / intent / capability / ui / component / structure / dependency"""
+"""规划阶段节点: analysis(含意图+验收标准) / capability / ui / component / structure
+
+原 intentNode 已合并进 analysisNode (一次结构化调用同时产出 intent 与 acceptanceCriteria),
+原 dependencyNode 静态占位节点已删除 (依赖扫描由 assembleNode 真实完成)。
+"""
 import json
 import logging
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from ..dependency_builder import read_template_package_json
 from ..llm import get_structured_model
 from ..mock_utils import try_execute_mock
 from ..prompts.planning import (
     ANALYSIS_SYSTEM_PROMPT,
     CAPABILITY_SYSTEM_PROMPT,
     COMPONENT_SYSTEM_PROMPT,
-    INTENT_PROMPT,
     STRUCTURE_SYSTEM_PROMPT,
     UI_SYSTEM_PROMPT,
 )
+from ..requirement_audit import format_acceptance_criteria, state_user_request
 from ..retry import with_retry
-from ..schemas import Analysis, Capability, ComponentSpecs, Intent, Structure, UI
+from ..schemas import Analysis, Capability, ComponentSpecs, Structure, UI
 
 logger = logging.getLogger("server.planning")
 
@@ -27,11 +30,39 @@ def _dump(result) -> dict:
     return result.model_dump() if hasattr(result, "model_dump") else dict(result)
 
 
+def _fallback_intent(analysis: dict) -> dict:
+    """兼容旧 mock / 极端情况下缺 intent: 用 analysis 摘要拼最小产品意图, 避免下游直接跳过"""
+    summary = str(analysis.get("summary") or "用户应用")
+    return {
+        "product": {
+            "name": "App",
+            "description": summary,
+            "targetUsers": ["通用用户"],
+            "primaryScenario": summary,
+        },
+        "goals": {"primary": [], "secondary": []},
+        "nonGoals": [],
+        "assumptions": [],
+        "category": "Web应用",
+    }
+
+
 async def analysis_node(state: dict) -> dict:
     mock = await try_execute_mock(state, "analysisNode", "analysisResult.json", "analysis")
     if mock:
         analysis = mock.get("analysis") or {}
-        return {**mock, "skipGeneration": analysis.get("type") in ("QA", "CHIT_CHAT")}
+        skip = analysis.get("type") in ("QA", "CHIT_CHAT")
+        intent = None
+        if not skip:
+            intent = mock.get("intent") or analysis.get("intent")
+            if not intent:
+                # 旧 mock 只有 intentResult.json: 直接读来兼容
+                try:
+                    from ..config import MOCK_DIR
+                    intent = json.loads((MOCK_DIR / "intentResult.json").read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    intent = _fallback_intent(analysis)
+        return {**mock, "analysis": analysis, "intent": intent, "skipGeneration": skip}
 
     messages: list = []
     raw_messages = state.get("messages") or []
@@ -42,35 +73,20 @@ async def analysis_node(state: dict) -> dict:
         role = last.get("role") if isinstance(last, dict) else getattr(last, "role", "user")
         messages = [HumanMessage(content=text) if role == "user" else AIMessage(content=text)]
 
-    logger.info("📋 [AnalysisNode] 开始意图分析")
+    logger.info("📋 [AnalysisNode] 一次调用完成需求分析 + 产品意图 + 验收标准")
     model = get_structured_model(Analysis)
     result = await with_retry(model, [SystemMessage(content=ANALYSIS_SYSTEM_PROMPT), *messages])
     data = _dump(result)
-    logger.info("📊 [AnalysisNode] 用户意图: %s", data.get("type"))
-    return {"analysis": data, "skipGeneration": data.get("type") in ("QA", "CHIT_CHAT")}
-
-
-async def intent_node(state: dict) -> dict:
-    if state.get("skipGeneration"):
-        logger.info("[IntentNode] skipGeneration=true, skipping.")
-        return {"intent": None}
-
-    mock = await try_execute_mock(state, "intentNode", "intentResult.json", "intent")
-    if mock:
-        return mock
-
-    analysis = state.get("analysis") or {}
-    summary = analysis.get("summary") or "用户未提供有效信息"
-    tags = ", ".join(analysis.get("tags") or [])
-    design = analysis.get("designAnalysis")
-    design_context = f"\n\n[关联的设计稿分析]: {design}" if design else ""
-    context_message = f"用户需求总结: {summary}\n关键标签: {tags}{design_context}"
-
-    model = get_structured_model(Intent)
-    result = await with_retry(
-        model, [SystemMessage(content=INTENT_PROMPT), HumanMessage(content=context_message)]
-    )
-    return {"intent": _dump(result)}
+    skip = data.get("type") in ("QA", "CHIT_CHAT")
+    # QA/CHIT_CHAT 保持原 intentNode 行为: intent=None, 让下游节点按原逻辑跳过生成
+    intent = None if skip else (data.get("intent") or _fallback_intent(data))
+    criteria = data.get("acceptanceCriteria") or []
+    logger.info("📊 [AnalysisNode] 用户意图: %s, 验收项: %d 条", data.get("type"), len(criteria))
+    return {
+        "analysis": data,
+        "intent": intent,
+        "skipGeneration": skip,
+    }
 
 
 async def capability_node(state: dict) -> dict:
@@ -83,13 +99,18 @@ async def capability_node(state: dict) -> dict:
     if mock:
         return mock
 
+    criteria = (state.get("analysis") or {}).get("acceptanceCriteria") or []
+    user_request = state_user_request(state)
+    human_prompt = (
+        f"【用户原始需求】\n{user_request or '无'}\n\n"
+        f"【必须逐条覆盖的验收项 (acceptanceCriteria)】\n{format_acceptance_criteria(criteria)}\n\n"
+        f"【产品意图 Intent】\n{json.dumps(intent, ensure_ascii=False, indent=2)}\n\n"
+        "请规划完整的能力蓝图，并在 description 中明确体现每个 high 验收项由哪个 page/behavior/dataModel 承载。"
+    )
     model = get_structured_model(Capability)
     result = await with_retry(
         model,
-        [
-            SystemMessage(content=CAPABILITY_SYSTEM_PROMPT),
-            HumanMessage(content=f"请基于以下产品意图进行能力分析：\n{json.dumps(intent, ensure_ascii=False, indent=2)}"),
-        ],
+        [SystemMessage(content=CAPABILITY_SYSTEM_PROMPT), HumanMessage(content=human_prompt)],
     )
     return {"capabilities": _dump(result)}
 
@@ -192,8 +213,14 @@ async def structure_node(state: dict) -> dict:
     models_list = "\n".join(f"- ModelId: {m.get('modelId')} (Desc: {m.get('description')})" for m in data_models)
     pages_list = "\n".join(f"- PageId: {p.get('pageId')} (Route: {p.get('route')})" for p in pages)
 
+    criteria = (state.get("analysis") or {}).get("acceptanceCriteria") or []
+    user_request = state_user_request(state)
     user_prompt = f"""
 任务目标：将架构规划转化为具体的文件系统路径列表。
+
+0. 【用户原始需求与验收项 (文件结构必须能承载全部 high 验收项)】
+{user_request or '无'}
+{format_acceptance_criteria(criteria)}
 
 1. 【UI 页面规划】必须为每个 Page 生成 /src/pages/{{PageName}}.vue 文件。
 {pages_list}
@@ -212,16 +239,3 @@ async def structure_node(state: dict) -> dict:
         model, [SystemMessage(content=STRUCTURE_SYSTEM_PROMPT), HumanMessage(content=user_prompt)]
     )
     return {"structure": _dump(result)}
-
-
-async def dependency_node(state: dict) -> dict:
-    """程序化节点: 只读取模板 package.json 作为基座, import 扫描在 assemble 阶段完成"""
-    template_pkg = read_template_package_json()
-    logger.info("[DependencyNode] Template dependencies: %d packages", len(template_pkg.get("dependencies", {})))
-    return {
-        "dependency": {
-            "packageJson": template_pkg,
-            "dependencies": {},
-            "reason": "模板基座依赖已加载，import 扫描将在组装阶段完成",
-        }
-    }

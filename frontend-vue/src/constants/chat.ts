@@ -19,14 +19,15 @@ export const PHASE_INFO: Record<Phase, { title: string; order: number }> = {
   mcpView: { title: '代码生成', order: 2 },
   editPlanning: { title: '需求理解', order: 1 },
   editView: { title: '代码修改', order: 2 },
+  kbFlow: { title: '知识库问答', order: 1 },
 };
 
 export const PHASE_NODES: Partial<Record<Phase, StepType[]>> = {
-  planning: ['analysis', 'intent', 'capabilities', 'ui', 'components', 'structure', 'dependency'],
+  planning: ['analysis', 'capabilities', 'ui', 'components', 'structure'],
   foundation: ['types', 'utils', 'mockData'],
   logic: ['service', 'hooks'],
   view: ['componentsCode', 'pagesCode', 'layouts', 'styles'],
-  assembly: ['app', 'files', 'verify'],
+  assembly: ['app', 'files', 'requirementCheck', 'verify'],
   mcpPlanning: ['designParse', 'codePlan'],
   mcpView: ['codeGen'],
 };
@@ -45,13 +46,22 @@ export const EDIT_PHASE_NODES: Partial<Record<Phase, StepType[]>> = {
   assembly: ['files', 'verify', 'selfCheck'],
 };
 
+// 知识库问答工作流的阶段节点
+export const KB_PHASE_NODES: Partial<Record<Phase, StepType[]>> = {
+  kbFlow: ['kbExpand', 'kbVectorize', 'kbRetrieve', 'kbRank', 'kbAnswer'],
+};
+
 export function getPhaseNodes(phase: string, flow?: string): StepType[] {
+  if (flow === 'knowledge') return KB_PHASE_NODES[phase as Phase] ?? [];
   if (flow === 'edit') return EDIT_PHASE_NODES[phase as Phase] ?? PHASE_NODES[phase as Phase] ?? [];
   if (flow === 'mcp') return MCP_PHASE_NODES[phase as Phase] ?? PHASE_NODES[phase as Phase] ?? [];
   return PHASE_NODES[phase as Phase] ?? [];
 }
 
 export function getPhaseByNode(nodeName: string): Phase | undefined {
+  for (const [phase, nodes] of Object.entries(KB_PHASE_NODES)) {
+    if ((nodes as string[]).includes(nodeName)) return phase as Phase;
+  }
   for (const [phase, nodes] of Object.entries(EDIT_PHASE_NODES)) {
     if ((nodes as string[]).includes(nodeName)) return phase as Phase;
   }
@@ -65,13 +75,11 @@ export function getPhaseByNode(nodeName: string): Phase | undefined {
 }
 
 export const NEXT_STEP_MAP: Record<string, string> = {
-  analysis: 'intent',
-  intent: 'capabilities',
+  analysis: 'capabilities',
   capabilities: 'ui',
   ui: 'components',
   components: 'structure',
-  structure: 'dependency',
-  dependency: 'types',
+  structure: 'types',
   types: 'utils',
   utils: 'mockData',
   mockData: 'service',
@@ -82,7 +90,8 @@ export const NEXT_STEP_MAP: Record<string, string> = {
   layouts: 'styles',
   styles: 'app',
   app: 'files',
-  files: 'verify',
+  files: 'requirementCheck',
+  requirementCheck: 'verify',
   verify: 'done',
 };
 
@@ -102,6 +111,15 @@ export const EDIT_NEXT_STEP_MAP: Record<string, string> = {
   files: 'verify',
   verify: 'selfCheck',
   selfCheck: 'done',
+};
+
+// 知识库问答步骤链
+export const KNOWLEDGE_NEXT_STEP_MAP: Record<string, string> = {
+  kbExpand: 'kbVectorize',
+  kbVectorize: 'kbRetrieve',
+  kbRetrieve: 'kbRank',
+  kbRank: 'kbAnswer',
+  kbAnswer: 'done',
 };
 
 // 「要一个新的」类需求: 说明这轮要从零重跑标准流程, 而不是在旧代码上改
@@ -128,21 +146,24 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
   designParse: {
     title: '设计稿解析',
     description: {
-      pending: '正在调用社区 code design MCP + DeepSeek 视觉解析设计稿...',
+      pending: '正在调用 DeepSeek Flash 识图，精准解析设计稿的布局、颜色与文字...',
       success: (data) => {
         const d = data as {
           regionCount?: number;
           textCount?: number;
           image?: { width?: number; height?: number };
+          model?: string;
+          cards?: number;
+          palette?: string[];
           vision?: { enabled?: boolean; model?: string; nav?: string[]; pageTitle?: string; buttons?: string[] };
         };
-        const base = `MCP 解析完成：${d?.image?.width || 0}×${d?.image?.height || 0} 画布，${d?.regionCount || 0} 个区域，${d?.textCount || 0} 段文本。`;
+        const base = `DeepSeek Flash 解析完成：${d?.image?.width || 0}×${d?.image?.height || 0} 画布，${d?.cards || d?.regionCount || 0} 个区域，${d?.textCount || 0} 段文本。`;
         if (!d?.vision?.enabled) return base;
         const bits: string[] = [];
         if (d.vision.pageTitle) bits.push(`标题「${d.vision.pageTitle}」`);
         if (d.vision.nav?.length) bits.push(`菜单 ${d.vision.nav.join('/')}`);
         if (d.vision.buttons?.length) bits.push(`按钮 ${d.vision.buttons.join(' / ')}`);
-        return `${base} ${d.vision.model || '视觉模型'} 已逐字读取文案${bits.length ? `：${bits.join('，')}` : ''}。`;
+        return `${base} ${d.vision.model || 'DeepSeek Flash'} 已精准识别布局、颜色与文案${bits.length ? `：${bits.join('，')}` : ''}。`;
       },
     },
   },
@@ -156,7 +177,7 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
   codeGen: {
     title: '代码生成',
     description: {
-      pending: 'DeepSeek 正在像素级还原设计稿...',
+      pending: 'DeepSeek 正在按视觉解析结果像素级还原设计稿...',
       success: (data) => `已生成 ${(data as { fileCount?: number })?.fileCount || 0} 个代码文件。`,
     },
   },
@@ -184,14 +205,7 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
   },
   analysis: {
     title: '需求分析',
-    description: { pending: '正在拆解您的需求...', success: '需求拆解完成，核心场景已确认。' },
-  },
-  intent: {
-    title: '意图识别',
-    description: {
-      pending: '识别用户核心意图...',
-      success: (data) => `构建类型: ${(data as { category?: string })?.category || 'General'}`,
-    },
+    description: { pending: '正在分析需求、产品意图并拆解验收标准...', success: '需求拆解完成，核心场景与验收标准已确认。' },
   },
   capabilities: {
     title: '能力检查',
@@ -208,10 +222,6 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
   structure: {
     title: '结构规划',
     description: { pending: '生成项目文件结构...', success: '项目目录结构规划完成。' },
-  },
-  dependency: {
-    title: '依赖分析',
-    description: { pending: '分析项目所需依赖...', success: '依赖环境配置完成。' },
   },
   types: {
     title: '类型生成',
@@ -263,6 +273,27 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
       },
     },
   },
+  requirementCheck: {
+    title: '需求验收',
+    description: {
+      pending: '正在调用 DeepSeek 逐条核对生成结果是否满足原始需求...',
+      success: (data) => {
+        const d = data as {
+          ok?: boolean;
+          skipped?: boolean;
+          fixedFiles?: string[];
+          issues?: { criterionId?: string; requirement?: string }[];
+          message?: string;
+        };
+        if (d?.skipped) return d.message || '需求验收已跳过。';
+        if (d?.ok) return d?.message || '需求验收通过，所有验收项均已落地。';
+        if (d?.issues?.length) {
+          return `需求验收发现 ${d.issues.length} 个缺口：${d.issues.slice(0, 2).map((i) => i.requirement).filter(Boolean).join('；')}`;
+        }
+        return d?.message || '需求验收未通过。';
+      },
+    },
+  },
   verify: {
     title: '运行检查',
     description: {
@@ -295,7 +326,7 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
   selfCheck: {
     title: '修改自测',
     description: {
-      pending: '正在核对这轮改动是否真的生效...',
+      pending: '正在调用 DeepSeek 检查全部文件，核对修改是否真的生效...',
       success: (data) => {
         const d = data as {
           ok?: boolean;
@@ -310,6 +341,69 @@ export const STEP_DEFINITIONS: Record<string, StepContent> = {
         const files = (d?.changed || []).map((p) => p.split('/').pop()).join('、');
         return d?.ok ? `改动已生效：${files || '无文件'}` : '自测未通过。';
       },
+    },
+  },
+  kbExpand: {
+    title: '问题理解与语义扩充',
+    description: {
+      pending: '正在结合上下文理解问题，把模糊语义扩充为更明确的检索问题...',
+      success: (data) => {
+        const d = data as { expanded?: string; keywords?: string[] };
+        const expanded = (d?.expanded || '').trim();
+        const keywords = (d?.keywords || []).filter(Boolean);
+        const base = expanded ? `已优化为更明确的语义：${expanded}` : '已明确问题语义。';
+        return keywords.length ? `${base}（关键词：${keywords.join('、')}）` : base;
+      },
+    },
+  },
+  kbVectorize: {
+    title: '语义向量化',
+    description: {
+      pending: '正在使用向量模型将优化后的语义转换为向量...',
+      success: (data) => {
+        const d = data as { model?: string; dimension?: number };
+        return `已生成 ${d?.dimension || 0} 维语义向量${d?.model ? `（${d.model}）` : ''}。`;
+      },
+    },
+  },
+  kbRetrieve: {
+    title: '关键字 + 向量混合检索',
+    description: {
+      pending: '正在所选知识库中同时进行向量语义检索与关键字检索...',
+      success: (data) => {
+        const d = data as { hitCount?: number; docName?: string; docNames?: string[]; keywordCount?: number };
+        const names = (d?.docNames || []).filter(Boolean);
+        const doc = names.length > 0
+          ? names.map((name) => `《${name}》`).join('、')
+          : d?.docName
+            ? `《${d.docName}》`
+            : '所选知识库';
+        const kw = d?.keywordCount ? `，结合 ${d.keywordCount} 个关键词` : '';
+        return `已在${doc}中通过混合检索召回 ${d?.hitCount || 0} 个候选片段${kw}。`;
+      },
+    },
+  },
+  kbRank: {
+    title: '排序筛选 TOP3',
+    description: {
+      pending: '正在按相关度排序，筛选 TOP3 最精确的片段...',
+      success: (data) => {
+        const d = data as {
+          topK?: number;
+          items?: Array<{ rankScore?: number; score?: number }>;
+        };
+        const best = d?.items?.[0];
+        const bestScore = best?.rankScore ?? best?.score;
+        const scoreText = typeof bestScore === 'number' ? `，最高综合分 ${bestScore}` : '';
+        return `已选出 TOP${d?.topK || 0} 最相关片段${scoreText}。`;
+      },
+    },
+  },
+  kbAnswer: {
+    title: '内容整合与最优片段回答',
+    description: {
+      pending: '正在整合 TOP3 片段，生成最终回答...',
+      success: '已整合最相关片段并生成回答。',
     },
   },
 };

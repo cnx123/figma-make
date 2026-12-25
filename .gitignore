@@ -22,6 +22,8 @@ uploads/
 
 # ===== 模型 / OCR 数据文件 =====
 *.traineddata
+# 本机离线语音识别缓存 (whisper.cpp 二进制与 ggml 模型，体积较大，不入库)
+server-py/.cache/
 
 # ===== 编辑器 / 系统 =====
 .vscode/

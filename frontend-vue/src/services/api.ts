@@ -1,6 +1,9 @@
 // SSE 流式聊天服务 (移植自原 services/api.ts)
 import { API_BASE_URL, SSE_CONFIG } from '@/constants/config';
-import type { ChatMessage, StreamEvent } from '@/types';
+import type {
+  ChatMessage, ConversationRecord, ConversationSummary, KnowledgeDocument,
+  KnowledgeDocumentsResponse, KnowledgeSelection, ProjectVersion, StreamEvent,
+} from '@/types';
 
 export async function streamChat(
   messages: ChatMessage[],
@@ -8,11 +11,22 @@ export async function streamChat(
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
   files?: Record<string, string>,
+  knowledge?: KnowledgeSelection[],
 ): Promise<void> {
   const response = await fetch(`${API_BASE_URL}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages, threadId, ...(files && Object.keys(files).length ? { files } : {}) }),
+    body: JSON.stringify({
+      messages,
+      threadId,
+      ...(files && Object.keys(files).length ? { files } : {}),
+      ...(knowledge?.length
+        ? {
+            knowledgeDocIds: knowledge.map((item) => item.docId),
+            knowledgeDocNames: knowledge.map((item) => item.docName),
+          }
+        : {}),
+    }),
     signal,
   });
 
@@ -69,6 +83,59 @@ export async function deleteProject(
   }
 }
 
+export interface SaveConversationPayload {
+  title?: string;
+  projectId?: string;
+  projectName?: string;
+  currentVersion?: number;
+  currentFlow?: string | null;
+  messages: ChatMessage[];
+  messageThoughts: Record<string, unknown>;
+  versions: ProjectVersion[];
+  files: Record<string, string> | null;
+}
+
+/** 历史对话列表 (按最近更新时间倒序) */
+export async function fetchConversations(): Promise<ConversationSummary[]> {
+  const response = await fetch(`${API_BASE_URL}/api/conversations`);
+  if (!response.ok) throw new Error(`获取历史对话失败: ${response.status}`);
+  const data = await response.json();
+  return Array.isArray(data.conversations) ? data.conversations : [];
+}
+
+/** 单个历史对话完整内容 (消息、思维链、版本、生成文件) */
+export async function fetchConversation(id: string): Promise<ConversationRecord> {
+  const response = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`);
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `加载历史对话失败: ${response.status}`);
+  }
+  return response.json();
+}
+
+/** 保存/更新当前对话快照到后端 */
+export async function saveConversation(
+  id: string,
+  payload: SaveConversationPayload,
+): Promise<ConversationSummary | null> {
+  const response = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(`保存对话历史失败: ${response.status}`);
+  const data = await response.json();
+  return data.conversation ?? null;
+}
+
+/** 删除后端某条历史对话 */
+export async function deleteConversation(id: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) throw new Error(`删除历史对话失败: ${response.status}`);
+}
+
 export async function uploadImage(file: File): Promise<{ url: string }> {
   const formData = new FormData();
   formData.append('file', file);
@@ -81,4 +148,95 @@ export async function uploadImage(file: File): Promise<{ url: string }> {
     throw new Error(detail.detail ?? `上传失败: ${response.status}`);
   }
   return response.json();
+}
+
+/** 知识库文档列表 */
+export async function fetchKnowledgeDocuments(): Promise<KnowledgeDocumentsResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/knowledge/documents`);
+  if (!response.ok) throw new Error(`获取知识库列表失败: ${response.status}`);
+  const data = await response.json();
+  return {
+    documents: Array.isArray(data.documents) ? data.documents : [],
+    total: data.total ?? 0,
+    totalChunks: data.totalChunks ?? 0,
+    embeddingModel: data.embeddingModel ?? '',
+    chunkSize: data.chunkSize ?? 500,
+    chunkOverlap: data.chunkOverlap ?? 80,
+  };
+}
+
+/** 上传 Word 文档到知识库 (后端解析 -> 语义切分 -> 向量化 -> 存入向量库) */
+export async function uploadKnowledgeDocument(file: File): Promise<KnowledgeDocument> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const response = await fetch(`${API_BASE_URL}/api/knowledge/documents`, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `文档入库失败: ${response.status}`);
+  }
+  const data = await response.json();
+  if (!data.document) throw new Error('文档入库失败：后端未返回文档信息');
+  return data.document as KnowledgeDocument;
+}
+
+/** 语音识别结果（本机离线 whisper.cpp） */
+export interface SpeechTranscriptionResult {
+  text: string;
+  language: string;
+  durationMs: number;
+  elapsedMs?: number;
+  engine?: string;
+  model?: string;
+}
+
+export interface SpeechStatus {
+  ready: boolean;
+  binReady: boolean;
+  modelReady: boolean;
+  stage: string;
+  progress: number;
+  message: string;
+  error: string;
+  engine?: string;
+  model?: string;
+}
+
+/** 查询本机离线语音识别引擎与模型状态 */
+export async function fetchSpeechStatus(): Promise<SpeechStatus> {
+  const response = await fetch(`${API_BASE_URL}/api/speech/status`);
+  if (!response.ok) throw new Error(`获取语音识别状态失败: ${response.status}`);
+  return response.json();
+}
+
+/** 上传 WAV 录音到本机后端，由 whisper.cpp 离线转写（支持自动/中文/英文） */
+export async function transcribeSpeech(
+  audio: Blob,
+  language: 'auto' | 'zh' | 'en' = 'auto',
+): Promise<SpeechTranscriptionResult> {
+  const formData = new FormData();
+  formData.append('file', audio, 'speech.wav');
+  formData.append('language', language);
+  const response = await fetch(`${API_BASE_URL}/api/speech/transcribe`, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `语音识别失败: ${response.status}`);
+  }
+  return response.json();
+}
+
+/** 删除知识库文档 (同时删除其全部向量片段) */
+export async function deleteKnowledgeDocument(id: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/knowledge/documents/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `删除文档失败: ${response.status}`);
+  }
 }

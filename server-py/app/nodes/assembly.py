@@ -14,6 +14,7 @@ from ..llm import get_structured_model
 from ..mock_utils import try_execute_mock
 from ..normalizer import normalize_code_file, normalize_llm_result, strip_markdown_fences
 from ..prompts.assembly import APP_GEN_SYSTEM_PROMPT
+from ..requirement_audit import format_acceptance_criteria, state_user_request
 from ..retry import with_retry
 from ..schemas import AppGen
 
@@ -37,9 +38,18 @@ async def app_gen_node(state: dict) -> dict:
 
     layout_paths = "\n".join(f"- {l.get('path')}" for l in layouts.get("layoutsCode") or []) or "无"
     page_paths = "\n".join(f"- {p.get('path')}" for p in pages_code) or "无"
+    criteria_text = format_acceptance_criteria(
+        (state.get("analysis") or {}).get("acceptanceCriteria")
+    )
 
     human_prompt = f"""
 请生成应用路由入口文件 /src/router.ts。
+
+【用户原始需求 (所有被点名的页面/玩法入口都必须注册到路由，不能遗漏)】
+{state_user_request(state) or '无'}
+
+【验收标准 (acceptanceCriteria)】
+{criteria_text}
 
 【路由结构 (Layout -> Pages)】
 {route_info}
@@ -109,10 +119,9 @@ async def assemble_node(state: dict) -> dict:
     logger.info("--- Assembly Start ---")
     all_files = _collect_files(state)
 
-    # 1. 扫描 import -> 合并模板依赖
-    # (MCP 工作流没有 dependency 节点, 回退到模板 package.json, 保证 vue/router 等基底依赖不丢)
+    # 1. 扫描 import -> 合并模板依赖 (原 dependencyNode 已删除, 这里按真实 import 扫描补全)
     scanned = scan_dependencies(all_files)
-    template_pkg = (state.get("dependency") or {}).get("packageJson") or read_template_package_json()
+    template_pkg = read_template_package_json()
     final_pkg, added = build_package_json(scanned, template_pkg)
     logger.info("[Assembly] Scanned %d imports, added %d new deps: %s",
                 len(scanned), len(added), ", ".join(added) or "(none)")
@@ -139,6 +148,11 @@ async def assemble_node(state: dict) -> dict:
 
     stats = {
         "totalFiles": len(files),
+        "dependencyReport": {
+            "scannedImports": len(scanned),
+            "addedPackages": added,
+            "totalDependencies": len(final_pkg.get("dependencies") or {}),
+        },
         "categories": {
             "types": len((state.get("types") or {}).get("files") or []),
             "utils": len((state.get("utils") or {}).get("files") or []),

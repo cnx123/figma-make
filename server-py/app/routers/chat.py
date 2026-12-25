@@ -15,9 +15,10 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from ..config import EDIT_NODE_HANDLERS, MCP_NODE_HANDLERS, NODE_HANDLERS, UPLOAD_DIR
+from ..config import EDIT_NODE_HANDLERS, KNOWLEDGE_NODE_HANDLERS, MCP_NODE_HANDLERS, NODE_HANDLERS, UPLOAD_DIR
 from ..edit_flow import edit_agent
 from ..graph import traditional_agent
+from ..knowledge_flow import knowledge_agent
 from ..mcp_flow import mcp_agent
 
 logger = logging.getLogger("server.chat")
@@ -54,6 +55,12 @@ class ChatRequest(BaseModel):
     mockConfig: dict[str, bool] | None = None
     # 已有项目文件 {路径: 代码}, 用于对话式修改
     files: dict[str, str] | None = None
+    # 选中的知识库文档(支持多选): 传入后走知识库问答工作流 (语义扩充 -> 混合检索 -> TOP3 -> 整合回答)
+    # 兼容旧版单文档字段 knowledgeDocId / knowledgeDocName
+    knowledgeDocId: str | None = None
+    knowledgeDocName: str | None = None
+    knowledgeDocIds: list[str] | None = None
+    knowledgeDocNames: list[str] | None = None
 
 
 def _extract_image_urls(messages: list[dict]) -> list[str]:
@@ -124,6 +131,41 @@ async def chat(body: ChatRequest):
     async def event_stream():
         yield ": keep-alive\n\n"
         try:
+            kb_ids: list[str] = []
+            for raw_id in [*(body.knowledgeDocIds or []), *([body.knowledgeDocId] if body.knowledgeDocId else [])]:
+                doc_id = str(raw_id or "").strip()
+                if doc_id and doc_id not in kb_ids:
+                    kb_ids.append(doc_id)
+            if kb_ids:
+                # ===== 知识库问答工作流: 语义扩充 -> 向量化 -> 关键字+向量混合检索 -> TOP3 排序 -> 整合回答 =====
+                raw_names = list(body.knowledgeDocNames or [])
+                if not raw_names and body.knowledgeDocName:
+                    raw_names = [body.knowledgeDocName]
+                kb_names: list[str] = []
+                for idx, doc_id in enumerate(kb_ids):
+                    raw_name = str(raw_names[idx]).strip() if idx < len(raw_names) and raw_names[idx] else ""
+                    kb_names.append(raw_name or doc_id)
+                logger.info(
+                    "📚 知识库问答工作流启动: docs=%s",
+                    " / ".join(f"{name} ({doc_id})" for name, doc_id in zip(kb_names, kb_ids)),
+                )
+                input_state = {
+                    "messages": messages,
+                    "docIds": kb_ids,
+                    "docNames": kb_names,
+                    "docId": kb_ids[0],
+                    "docName": "、".join(kb_names),
+                }
+                async for chunk in knowledge_agent.astream(input_state, stream_mode="updates"):
+                    for node_name, node_output in chunk.items():
+                        handler = KNOWLEDGE_NODE_HANDLERS.get(node_name)
+                        if not handler or not isinstance(node_output, dict):
+                            continue
+                        for event in _node_events(handler, node_output):
+                            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+
             if image_urls:
                 # ===== MCP 工作流: 社区 code design MCP 解析 -> DeepSeek 生成 =====
                 image_paths = await asyncio.to_thread(_resolve_image_paths, image_urls)

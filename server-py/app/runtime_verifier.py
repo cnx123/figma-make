@@ -37,6 +37,11 @@ from .config import TEMPLATE_DIR
 from .llm import get_main_model, get_structured_model
 from .normalizer import strip_markdown_fences
 from .prompts.verify import DIAGNOSE_SYSTEM_PROMPT, DIAGNOSE_USER_TEMPLATE
+from .requirement_audit import (
+    FEATURE_REPAIR_SYSTEM_PROMPT,
+    audit_generated_app,
+    build_requirement_repair_prompt,
+)
 from .retry import with_retry
 
 logger = logging.getLogger("server.verify")
@@ -64,6 +69,8 @@ INSTALL_TIMEOUT = float(os.getenv("VERIFY_INSTALL_TIMEOUT", "240"))
 MAX_FIX_ROUNDS = int(os.getenv("VERIFY_FIX_ROUNDS", "3"))
 # 结构性修复 (补缺失文件 / 修 router.ts) 的独立预算
 STRUCTURAL_ROUNDS = int(os.getenv("VERIFY_STRUCTURAL_ROUNDS", "3"))
+# 页面接口错配 / 显式功能未落地 的修复轮数 (在真跑构建之前执行)
+FEATURE_FIX_ROUNDS = int(os.getenv("VERIFY_FEATURE_ROUNDS", "2"))
 
 _EDITABLE_RE = re.compile(
     r"^/src/(?:components|pages|layouts|composables|utils|services|types|stores?|hooks)/[\w.-]+\.(?:vue|ts)$"
@@ -556,6 +563,33 @@ async def _fix_file(path: str, content: str, log_text: str, plan: str = "") -> s
     return fixed + ("\n" if not fixed.endswith("\n") else "")
 
 
+async def _repair_feature_file(
+    path: str,
+    content: str,
+    user_request: str,
+    file_issues: list[dict],
+    files: dict[str, str],
+) -> str | None:
+    """修复页面组件接口错配 / 显式功能未落地, 输出完整文件"""
+    model = get_main_model()
+    prompt = build_requirement_repair_prompt(path, content, user_request, file_issues, files)
+    try:
+        response = await model.ainvoke([
+            SystemMessage(content=FEATURE_REPAIR_SYSTEM_PROMPT),
+            HumanMessage(content=prompt),
+        ])
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Verify] 功能/接口修复调用失败 %s: %s", path, error)
+        return None
+    text = response.content if isinstance(response.content, str) else str(response.content)
+    fixed = (strip_markdown_fences(text) or "").strip()
+    if not fixed or len(fixed) < max(120, int(len(content) * 0.35)):
+        logger.warning("[Verify] %s 功能/接口修复结果异常 (原 %d 字符, 新 %d 字符), 丢弃",
+                       path, len(content), len(fixed))
+        return None
+    return fixed + ("\n" if not fixed.endswith("\n") else "")
+
+
 def _rebuild_router(files: dict[str, str]) -> str:
     """按现有页面重新生成一份一定能构建的 router.ts"""
     pages = sorted(p for p in files if p.startswith("/src/pages/") and p.endswith(".vue"))
@@ -634,8 +668,19 @@ def _normalize_router(files: dict[str, str]) -> bool:
     return False
 
 
-async def verify_and_fix(files: dict[str, str], max_rounds: int | None = None) -> tuple[dict, dict[str, str]]:
-    """真跑构建, 失败就修, 返回 (摘要, 修复后的文件表)"""
+async def verify_and_fix(
+    files: dict[str, str],
+    max_rounds: int | None = None,
+    user_request: str = "",
+    enable_feature_audit: bool = False,
+) -> tuple[dict, dict[str, str]]:
+    """真跑构建, 失败就修, 返回 (摘要, 修复后的文件表)
+
+    enable_feature_audit=True 时, 在构建前先做:
+      1. 组件真实接口契约审计 (未声明 props / 缺失必填 props / 未声明 events)
+      2. 用户显式功能需求审计 (轮播/标签页/图表等是否真的渲染并接入数据)
+    发现问题让模型按组件接口表修复页面/组件, 再进入 vite build 校验。
+    """
     editable = {p for p in files if _EDITABLE_RE.match(p)}
     package_json = files.get("/package.json")
     # 兜底: 模板表达式里的 TS 语法 (as / 非空断言) vite build 能过但沙箱预览会报
@@ -652,6 +697,63 @@ async def verify_and_fix(files: dict[str, str], max_rounds: int | None = None) -
     errors: list[str] = []
     started = time.monotonic()
     stub_fallback_done = False
+    feature_report: dict | None = None
+    feature_rounds_used = 0
+
+    # 功能/组件接口自检与修复: 解决「组件实现了功能但页面传错 props/events / 没用真实数据源导致不展示」
+    if enable_feature_audit:
+        try:
+            feature_report = audit_generated_app(files, user_request)
+            for feature_round in range(FEATURE_FIX_ROUNDS):
+                if feature_report.get("ok"):
+                    break
+                targets = [t for t in feature_report.get("targets") or [] if t in files][:3]
+                if not targets:
+                    break
+                all_issues = feature_report.get("issues") or []
+                logger.info(
+                    "[Verify] 功能/接口自检第 %d 轮发现 %d 个问题, 修复目标: %s",
+                    feature_round + 1, len(all_issues), ", ".join(targets),
+                )
+                for issue in all_issues[:6]:
+                    logger.info("[Verify] - %s", issue.get("message"))
+                fixes = await asyncio.gather(*[
+                    _repair_feature_file(
+                        path,
+                        files[path],
+                        user_request,
+                        [i for i in all_issues if i.get("file") == path],
+                        files,
+                    )
+                    for path in targets
+                ])
+                changed = False
+                feature_rounds_used += 1
+                for path, new_content in zip(targets, fixes):
+                    if not new_content:
+                        continue
+                    if path.endswith(".vue"):
+                        new_content, _ = sanitize_vue_template(new_content)
+                    if new_content != files[path]:
+                        files[path] = new_content
+                        if path not in fixed_files:
+                            fixed_files.append(path)
+                        changed = True
+                        logger.info("[Verify] 已按真实组件接口/显式需求修复 %s (第 %d 轮)", path, feature_round + 1)
+                if not changed:
+                    break
+                feature_report = audit_generated_app(files, user_request)
+            if feature_report.get("ok"):
+                logger.info("[Verify] 功能/接口自检通过")
+            else:
+                logger.warning(
+                    "[Verify] 功能/接口自检仍有 %d 个问题: %s",
+                    len(feature_report.get("issues") or []),
+                    "；".join(str(i.get("message")) for i in (feature_report.get("issues") or [])[:3]),
+                )
+        except Exception as error:  # noqa: BLE001
+            logger.exception("[Verify] 功能/接口自检异常, 跳过: %s", error)
+            feature_report = None
 
     # 兜底修复: 全项目扫描「导入了但目标文件没导出」的名字, 一次全部补齐
     # (缺文件被动态创建后经常带出不存在的导入, 不先修的话构建日志每轮只报一个)
@@ -827,6 +929,15 @@ async def verify_and_fix(files: dict[str, str], max_rounds: int | None = None) -
             "category": diagnosis.category,
             "reason": diagnosis.reason,
             "files": diagnosis.files,
+        }
+    if feature_report is not None:
+        summary["featureCheck"] = {
+            "ok": bool(feature_report.get("ok")),
+            "rounds": feature_rounds_used,
+            "issues": [
+                str(issue.get("message"))
+                for issue in (feature_report.get("issues") or [])[:20]
+            ],
         }
     if install_warning:
         summary["dependencyWarning"] = install_warning

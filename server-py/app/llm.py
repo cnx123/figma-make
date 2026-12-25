@@ -19,8 +19,8 @@ _glm: ChatOpenAI | None = None
 _qwen: ChatOpenAI | None = None
 
 
-def _llm_temperature(env_name: str = "LLM_TEMPERATURE", default: float = 0.0) -> float:
-    """代码生成温度: 默认 0 (最稳定/最不易幻觉), 可用 env 覆盖但限制在 0~0.5"""
+def _llm_temperature(env_name: str = "LLM_TEMPERATURE", default: float = 0.3) -> float:
+    """代码生成温度: 默认 0.3 (代码修改实测更稳更准), 可用 env 覆盖但限制在 0~0.5"""
     raw = os.getenv(env_name, str(default)).strip()
     try:
         value = float(raw)
