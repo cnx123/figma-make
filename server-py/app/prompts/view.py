@@ -273,6 +273,7 @@ const { data: novel, loading } = useNovel(id);
 
 **关键规范总结**:
 - 页面只含 main 内容区；不要导入或渲染 Navbar/Header/Sidebar/Footer 等全局壳层组件 (除非可用组件接口表明确提供且用户要求)
+- 全局头部最多出现一次：如果 Layout 已有 header 或导航，页面内禁止再写 <header>/<Header/>/<Navbar/>/<TopBar/>；单页项目不要额外套头部组件
 - 详情页返回按钮 ArrowLeft + RouterLink
 - Hash 路由: RouterLink / useRouter().push，严禁 <a href="/...">
 - composable 解构重命名: const { data: novels, loading } = useNovels()
@@ -296,7 +297,8 @@ LAYOUT_GEN_SYSTEM_PROMPT = """
    **不要生成** Header / Footer / Sidebar / Navbar / 品牌 logo / 全局导航菜单 / 固定顶栏。
 2. 只有用户明确要求「顶部导航/导航栏/页头/页脚/侧边栏/菜单栏」时，才添加最小必要的 Header 或 Sidebar；
    用户说「不需要头部/去掉导航」时必须保持纯容器。
-3. 不要在每个页面里再放 Navbar/Header 组件，也不要 Layout 头部 + 页面内导航重复出现。
+3. 不要在每个页面里再放 Navbar/Header 组件，也不要 Layout 头部 + 页面内导航重复出现；
+   全站最多一个头部：Layout 已有 <header> 时，页面内严禁再出现 <header>、<Header/>、<Navbar/>、<TopBar/> 等任何头部。
 4. 使用 <RouterView /> 渲染子页面内容；页面主内容区占满整宽，不要额外套左侧留白。
 
 【核心生成规则】

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from ..code_cleaner import clean_files, layout_warnings
+from ..code_cleaner import clean_files, dedupe_duplicate_headers, layout_warnings
 from ..config import TEMPLATE_DIR
 from ..dependency_builder import build_package_json, read_template_package_json, scan_dependencies
 from ..llm import get_structured_model
@@ -329,6 +329,13 @@ async def post_process_node(state: dict) -> dict:
         is_edit_flow = "editIntent" in state or "baseFiles" in state
         keep_chrome = is_edit_flow or is_design_flow or _wants_chrome(_last_user_text(state))
         files, dedupe_report = clean_files(files, keep_chrome=keep_chrome)
+        # 即使保留壳层 (显式要求导航 / 设计稿还原), 也保证全局头部只渲染一次:
+        # Layout 已有头部时裁掉页面内重复的 header/Header 组件, 单文件内多个头部只留第一个。
+        # 对话式修改流程跳过, 避免擅自改动用户原有布局。
+        if not is_edit_flow:
+            files, header_notes = dedupe_duplicate_headers(files)
+            for path, notes in header_notes.items():
+                dedupe_report.setdefault(path, []).extend(notes)
         layout_issues = layout_warnings(files)
     except Exception as error:  # noqa: BLE001
         logger.exception("[PostProcess] 代码去重失败, 已跳过: %s", error)

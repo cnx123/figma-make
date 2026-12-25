@@ -140,7 +140,11 @@ export function useChat() {
         const type = event.type;
         const data = event.data;
 
-        if (type === 'done') return;
+        if (type === 'done') {
+          // 流正常结束但仍有节点没回传结果 (如节点被跳过/中断): 立即收敛, 避免步骤一直转圈
+          chatStore.settlePendingThoughts(assistantId, '流程已结束，未收到该步骤结果');
+          return;
+        }
 
         if (type === 'error') {
           const payload = data as { message?: string };
@@ -246,6 +250,8 @@ export function useChat() {
         }
       }, undefined, filesPayload, knowledge);
     } catch (error) {
+      // 请求中断 (如隧道超时) 时把当前 pending 步骤收敛掉, 防止停留在转圈状态
+      chatStore.settlePendingThoughts(assistantId, '请求中断，未收到该步骤结果');
       chatStore.addThought(assistantId, {
         key: `error-${Date.now()}`,
         title: '发生错误',
@@ -253,6 +259,7 @@ export function useChat() {
         status: 'error',
       });
     } finally {
+      chatStore.settlePendingThoughts(assistantId, '流程已结束，未收到该步骤结果');
       chatStore.setLoading(false);
       sandpackStore.setIsAssembling(false);
       // 本轮对话结束: 把完整对话快照 (消息/思维链/版本/代码) 保存到后端历史

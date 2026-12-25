@@ -245,18 +245,200 @@ _CHROME_STEM_RE = re.compile(
     r"(?:Navbar|NavBar|Navigation|Topbar|TopBar|Header|Sidebar|SideBar|SideNav|Sidenav|Footer|AppShell)$",
     re.IGNORECASE,
 )
+# 页面内的标题/卡片头不是全局壳层, 不能误删
+_LOCAL_HEADER_STEM_RE = re.compile(
+    r"(?:Page|Card|Section|Table|Panel|Modal|Dialog|Column|List|Item|Content|Block|Hero)Header$",
+    re.IGNORECASE,
+)
+_HEADER_STEM_RE = re.compile(
+    r"(?:Header|Navbar|NavBar|Topbar|TopBar|Navigation)$",
+    re.IGNORECASE,
+)
+
+
+def _is_global_header_name(name: str) -> bool:
+    return bool(_HEADER_STEM_RE.search(name)) and not bool(_LOCAL_HEADER_STEM_RE.search(name))
 
 
 def _is_chrome_component(path: str, content: str) -> bool:
-    """判断是否是自动生成的壳层组件 (Navbar/Header/Sidebar/Footer 等)"""
+    """判断是否是自动生成的壳层组件 (Navbar/Header/Sidebar/Footer 等)
+
+    模型有时用 <div class="header"> 而不是 <header> 实现顶栏, 因此按组件命名判断,
+    但排除 PageHeader/CardHeader/SectionHeader 这类页面内标题头。
+    """
     if not (path.startswith("/src/components/") and path.endswith(".vue")):
         return False
     stem = path.rsplit("/", 1)[-1][:-4]
+    if _LOCAL_HEADER_STEM_RE.search(stem):
+        return False
     if not _CHROME_STEM_RE.search(stem):
         return False
-    template_match = re.search(r"<template\b[^>]*>([\s\S]*)</template>", content, re.IGNORECASE)
-    template = template_match.group(1) if template_match else content
-    return bool(re.search(r"<(?:header|nav|aside|footer)\b", template, re.IGNORECASE))
+    return "<template" in content.lower()
+
+
+def _imported_components(content: str) -> set[str]:
+    """提取 .vue 文件从相对路径导入的本地组件名"""
+    names: set[str] = set()
+    for match in re.finditer(
+        r"import\s+([A-Z][A-Za-z0-9]*)\s+from\s+['\"](\.\.?/[^'\"]+\.vue)['\"]",
+        content,
+    ):
+        names.add(match.group(1))
+    return names
+
+
+def _has_header_chrome(content: str) -> bool:
+    """文件是否渲染了全局头部 (<header> 或 Header/Navbar/TopBar 组件)"""
+    if re.search(r"<header\b", content, re.IGNORECASE):
+        return True
+    for name in _imported_components(content):
+        if _is_global_header_name(name):
+            return True
+    for match in re.finditer(r"<([A-Z][A-Za-z0-9]*)\b", content):
+        if _is_global_header_name(match.group(1)):
+            return True
+    return False
+
+
+def _template_span(content: str) -> tuple[int, int] | None:
+    open_match = re.search(r"<template\b[^>]*>", content, re.IGNORECASE)
+    close_index = content.lower().rfind("</template>")
+    if not open_match or close_index <= open_match.end():
+        return None
+    return open_match.end(), close_index
+
+
+def _find_balanced_ranges(text: str, tag: str) -> list[tuple[int, int]]:
+    """返回所有 <tag ...>...</tag> 的区间 (支持同名嵌套)"""
+    ranges: list[tuple[int, int]] = []
+    open_re = re.compile(rf"<{tag}\b[^>]*>", re.IGNORECASE)
+    token_re = re.compile(rf"</?{tag}\b[^>]*>", re.IGNORECASE)
+    pos = 0
+    while True:
+        match = open_re.search(text, pos)
+        if not match:
+            break
+        depth = 0
+        end = None
+        for token in token_re.finditer(text, match.start()):
+            closing = token.group(0).startswith("</")
+            depth += -1 if closing else 1
+            if depth == 0:
+                end = token.end()
+                break
+        if end is None:
+            break
+        ranges.append((match.start(), end))
+        pos = end
+    return ranges
+
+
+def _remove_ranges(text: str, ranges: list[tuple[int, int]]) -> str:
+    for start, end in sorted(ranges, key=lambda r: r[0], reverse=True):
+        text = text[:start] + text[end:]
+    return text
+
+
+def _header_component_ranges(template: str) -> list[tuple[int, int]]:
+    """模板中顶层 Header/Navbar/TopBar 组件标签的使用区间"""
+    ranges: list[tuple[int, int]] = []
+    tag_re = re.compile(rf"<([A-Z][A-Za-z0-9]*)\b", re.IGNORECASE)
+    pos = 0
+    while True:
+        match = tag_re.search(template, pos)
+        if not match:
+            break
+        name = match.group(1)
+        if not _is_global_header_name(name):
+            pos = match.end()
+            continue
+        safe = re.escape(name)
+        self_close = re.compile(rf"<{safe}\b[^>]*/>", re.DOTALL).search(template, match.start())
+        pair = re.compile(rf"<{safe}\b[^>]*>[\s\S]*?</{safe}>").search(template, match.start())
+        candidates = [m for m in (self_close, pair) if m and m.start() == match.start()]
+        if not candidates:
+            pos = match.end()
+            continue
+        chosen = min(candidates, key=lambda m: m.end())
+        ranges.append((chosen.start(), chosen.end()))
+        pos = chosen.end()
+    return ranges
+
+
+def _strip_unused_header_imports(content: str) -> str:
+    """去掉已不再使用的 Header/Navbar/TopBar 组件 import"""
+    names = {name for name in _imported_components(content) if _is_global_header_name(name)}
+    updated = content
+    for name in names:
+        if re.search(rf"<{re.escape(name)}\b", updated):
+            continue
+        updated = re.sub(
+            rf"^\s*import\s+{re.escape(name)}\s+from\s+['\"][^'\"]+['\"]\s*;?\s*$",
+            "",
+            updated,
+            flags=re.MULTILINE,
+        )
+    if names:
+        updated = re.sub(r"\n\s*\n(?:\s*\n)+", "\n\n", updated)
+    return updated
+
+
+def dedupe_duplicate_headers(files: dict[str, str]) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """确定性去除重复的全局头部: 同一页面/Layout 只保留一个头部, Layout 有头部时页面不再重复渲染"""
+    notes: dict[str, list[str]] = {}
+    result = dict(files)
+
+    layout_headers: set[str] = set()
+    for path, content in files.items():
+        if path.startswith("/src/layouts/") and path.endswith(".vue") and _has_header_chrome(content):
+            layout_headers.add(path)
+
+    for path, content in files.items():
+        if not (path.endswith(".vue") and (path.startswith("/src/pages/") or path.startswith("/src/layouts/"))):
+            continue
+        updated = content
+        removed: list[str] = []
+
+        # 1) Layout 已有全局头部: 页面内的 <header> 和 Header/Navbar/TopBar 组件都是重复的
+        if layout_headers and path.startswith("/src/pages/"):
+            span = _template_span(updated)
+            if span:
+                start, end = span
+                template = updated[start:end]
+                header_ranges = _find_balanced_ranges(template, "header")
+                if header_ranges:
+                    template = _remove_ranges(template, header_ranges)
+                    removed.append(f"<header>×{len(header_ranges)}")
+                comp_ranges = _header_component_ranges(template)
+                if comp_ranges:
+                    template = _remove_ranges(template, comp_ranges)
+                    removed.append(f"头部组件×{len(comp_ranges)}")
+                updated = updated[:start] + template + updated[end:]
+            # 清理页面里已删除的头部组件 import (只清理头部组件名)
+            updated = _strip_unused_header_imports(updated)
+
+        # 2) 单个文件内存在多个头部 (如 <header> + <Header/> 并列): 只保留第一个
+        span = _template_span(updated)
+        if span:
+            start, end = span
+            template = updated[start:end]
+            html_ranges = _find_balanced_ranges(template, "header")
+            comp_ranges = [
+                r for r in _header_component_ranges(template)
+                if not any(hs <= r[0] < he for hs, he in html_ranges)
+            ]
+            units = sorted(html_ranges + comp_ranges, key=lambda r: r[0])
+            if len(units) > 1:
+                extra = units[1:]
+                template = _remove_ranges(template, extra)
+                removed.append(f"重复头部×{len(extra)}")
+                updated = updated[:start] + template + updated[end:]
+                updated = _strip_unused_header_imports(updated)
+
+        if removed:
+            result[path] = updated
+            notes.setdefault(path, []).append("去除重复头部: " + ", ".join(removed))
+    return result, notes
 
 
 def _remove_chrome_usage(content: str, names: set[str]) -> str:

@@ -172,7 +172,32 @@ def check_single_page_chrome() -> str:
     kept_multi, _ = clean_files(multi, keep_chrome=True)
     if "<header" not in kept_multi["/src/layouts/MainLayout.vue"]:
         raise AssertionError("显式保留壳层时误删了 header")
-    return "默认裁掉头部壳层组件, 显式要求时保留"
+
+    # 重复头部: Layout 有 <header> 时页面内 <header>/Header 组件必须被裁掉; 显式保留时也去重
+    from app.code_cleaner import dedupe_duplicate_headers
+
+    header_files = {
+        "/src/layouts/MainLayout.vue": (
+            '<script setup lang="ts">\nimport AppHeader from "../components/AppHeader.vue";\n</script>\n'
+            '<template>\n<div>\n<header class="sticky">Brand</header>\n<AppHeader />\n'
+            '<main><RouterView /></main>\n</div>\n</template>\n'
+        ),
+        "/src/components/AppHeader.vue": '<template><div class="header">Brand Menu</div></template>\n',
+        "/src/pages/HomePage.vue": (
+            '<script setup lang="ts">\nimport AppHeader from "../components/AppHeader.vue";\n</script>\n'
+            '<template>\n<AppHeader />\n<header class="nav">Brand</header>\n<section>Home</section>\n</template>\n'
+        ),
+    }
+    kept, _ = clean_files(header_files, keep_chrome=True)
+    kept, _notes = dedupe_duplicate_headers(kept)
+    layout_text = kept["/src/layouts/MainLayout.vue"]
+    if layout_text.count("<header") + layout_text.count("<AppHeader") != 1:
+        raise AssertionError("Layout 内重复头部未去重")
+    if "AppHeader" in layout_text:
+        raise AssertionError("去重后残留未使用的 Header import")
+    if "<header" in kept["/src/pages/HomePage.vue"] or "AppHeader" in kept["/src/pages/HomePage.vue"]:
+        raise AssertionError("Layout 已有头部时页面内重复头部未裁掉")
+    return "默认裁掉头部壳层组件, 显式要求时保留且全局只渲染一次"
 
 
 # ------------------------------------------------------- 5. postProcess 不抛错

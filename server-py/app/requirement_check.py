@@ -51,11 +51,11 @@ def _enabled() -> bool:
 
 
 def _max_fix_rounds() -> int:
-    raw = os.getenv("VERIFY_REQUIREMENT_ROUNDS", "2").strip()
+    raw = os.getenv("VERIFY_REQUIREMENT_ROUNDS", "1").strip()
     try:
         return max(0, min(3, int(raw)))
     except ValueError:
-        return 2
+        return 1
 
 
 def _is_project_file(path: str) -> bool:

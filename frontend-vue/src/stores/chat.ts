@@ -60,6 +60,28 @@ export const useChatStore = defineStore('chat', {
       this.typingMessageIds = [];
       this.phaseCompletion = {};
       this.currentFlow = record.currentFlow ?? null;
+      // 历史记录里残留的 pending 步骤不能继续转圈 (上次流中断/未收到结果)
+      for (const messageId of Object.keys(this.messageThoughts)) {
+        this.settlePendingThoughts(messageId, '该步骤未返回结果，已结束');
+      }
+    },
+
+    /** 流结束/中断/加载历史时, 把仍然处于 pending 的步骤收敛为 error, 避免一直转圈 */
+    settlePendingThoughts(messageId: string, note = '流程已结束，未收到该步骤结果') {
+      const thoughts = this.messageThoughts[messageId];
+      if (!thoughts?.length) return;
+      for (const thought of thoughts) {
+        if (thought.type === 'phase' && thought.nodeDetails?.length) {
+          thought.nodeDetails = thought.nodeDetails.map((node) =>
+            node.status === 'pending'
+              ? { ...node, status: 'error' as const, description: note }
+              : node,
+          );
+        } else if (thought.status === 'pending') {
+          thought.status = 'error';
+          thought.description = note;
+        }
+      }
     },
 
     /** 用第一条用户消息生成对话标题 */
