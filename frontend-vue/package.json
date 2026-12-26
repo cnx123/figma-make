@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@codesandbox/sandpack-client": "2.19.8",
     "jszip": "^3.10.1",
     "lucide-vue-next": "^0.487.0",
     "pinia": "^2.3.0",
