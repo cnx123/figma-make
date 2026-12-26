@@ -32,6 +32,7 @@ RUN cd mcp-server && npm ci --omit=dev --registry="${NPM_REGISTRY}"
 
 # 应用代码与 Sandpack 模板 / mock 数据
 COPY server-py/app ./app
+COPY server-py/skills ./skills
 COPY server-py/templates ./templates
 COPY server-py/mock ./mock
 COPY server-py/scripts ./scripts
