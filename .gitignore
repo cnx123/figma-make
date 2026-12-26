@@ -10,6 +10,9 @@ __pycache__/
 .env
 .env.*
 !.env.example
+# HTTPS 证书与 ACME 校验目录
+certs/
+deploy/acme/
 
 # ===== 前端构建产物 =====
 dist/
