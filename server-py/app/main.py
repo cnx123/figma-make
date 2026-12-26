@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .config import PORT, UPLOAD_DIR
-from .routers import chat, conversations, health, knowledge, project, speech, template, upload
+from .routers import chat, conversations, health, knowledge, project, skills, speech, template, upload
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,6 +33,7 @@ app.include_router(upload.router)
 app.include_router(project.router)
 app.include_router(conversations.router)
 app.include_router(knowledge.router)
+app.include_router(skills.router)
 app.include_router(speech.router)
 app.mount("/api/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 

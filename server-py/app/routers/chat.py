@@ -20,6 +20,7 @@ from ..edit_flow import edit_agent
 from ..graph import traditional_agent
 from ..knowledge_flow import knowledge_agent
 from ..mcp_flow import mcp_agent
+from ..skills import build_skill_prompt
 
 logger = logging.getLogger("server.chat")
 router = APIRouter()
@@ -61,6 +62,8 @@ class ChatRequest(BaseModel):
     knowledgeDocName: str | None = None
     knowledgeDocIds: list[str] | None = None
     knowledgeDocNames: list[str] | None = None
+    # 选中的技能(内置或自定义): 把技能里的专业流程提示词注入对应工作流的提示词
+    skillIds: list[str] | None = None
 
 
 def _extract_image_urls(messages: list[dict]) -> list[str]:
@@ -131,6 +134,12 @@ async def chat(body: ChatRequest):
     async def event_stream():
         yield ": keep-alive\n\n"
         try:
+            # 选中的技能 -> 专业流程提示词块 (未选为空字符串, 对所有流程无影响)
+            skill_ids = [str(raw).strip() for raw in (body.skillIds or []) if str(raw or "").strip()]
+            skill_prompt = await asyncio.to_thread(build_skill_prompt, skill_ids)
+            if skill_prompt:
+                logger.info("🧩 已启用技能: %s", ", ".join(dict.fromkeys(skill_ids)))
+
             kb_ids: list[str] = []
             for raw_id in [*(body.knowledgeDocIds or []), *([body.knowledgeDocId] if body.knowledgeDocId else [])]:
                 doc_id = str(raw_id or "").strip()
@@ -155,6 +164,7 @@ async def chat(body: ChatRequest):
                     "docNames": kb_names,
                     "docId": kb_ids[0],
                     "docName": "、".join(kb_names),
+                    "skillPrompt": skill_prompt,
                 }
                 async for chunk in knowledge_agent.astream(input_state, stream_mode="updates"):
                     for node_name, node_output in chunk.items():
@@ -174,6 +184,7 @@ async def chat(body: ChatRequest):
                     "messages": messages,
                     "textPrompt": last_content.strip(),
                     "imagePaths": image_paths,
+                    "skillPrompt": skill_prompt,
                 }
                 async for chunk in mcp_agent.astream(input_state, config, stream_mode="updates"):
                     for node_name, node_output in chunk.items():
@@ -211,6 +222,7 @@ async def chat(body: ChatRequest):
                     "textPrompt": last_content.strip(),
                     "files": {"files": existing_files, "stats": {"totalFiles": len(existing_files)}},
                     "memoryKey": memory_key,
+                    "skillPrompt": skill_prompt,
                 }
                 async for chunk in edit_agent.astream(input_state, config, stream_mode="updates"):
                     for node_name, node_output in chunk.items():
@@ -222,7 +234,7 @@ async def chat(body: ChatRequest):
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
-            input_state = {"messages": messages}
+            input_state = {"messages": messages, "skillPrompt": skill_prompt}
             if mock_config:
                 input_state["mockConfig"] = mock_config
                 logger.info("🎭 Mock config: %s", mock_config)

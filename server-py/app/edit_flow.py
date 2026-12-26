@@ -59,6 +59,7 @@ REVIEW_PROJECT_CHAR_BUDGET = int(os.getenv("EDIT_REVIEW_CHAR_BUDGET", "160000"))
 class EditState(TypedDict, total=False):
     messages: list
     textPrompt: str
+    skillPrompt: str
     files: dict           # {"files": {path: content}, "stats": {...}} (与主流程一致)
     memoryKey: str
     editIntent: dict
@@ -364,6 +365,7 @@ async def edit_intent_node(state: EditState) -> dict:
     files = (state.get("files") or {}).get("files") or {}
     key = state.get("memoryKey")
     request_text = state.get("textPrompt") or ""
+    skill_block = str(state.get("skillPrompt") or "").strip()
     prompt = f"""【项目文件清单】
 {_project_context(files)}
 
@@ -378,6 +380,7 @@ async def edit_intent_node(state: EditState) -> dict:
 
 【用户最新消息】
 {request_text}
+{skill_block}
 
 请判断这轮是回答还是改代码, 并规划改动。"""
 
@@ -559,6 +562,7 @@ async def _edit_one_file(
         )
     prompt = f"""【用户需求】
 {request_text}
+{str(state.get("skillPrompt") or "").strip()}
 
 【修改计划】
 {intent.get("plan") or ""}
@@ -797,8 +801,11 @@ async def _review_edit(state: EditState, before: dict[str, str], after: dict[str
     changed = [p for p in changed if p in files]
     targets = [p for p in (intent.get("targets") or []) if p in files] or changed
     project_text, included = _project_files_for_review(files, changed)
+    review_request = "\n".join(
+        part for part in [state.get("textPrompt") or "", str(state.get("skillPrompt") or "").strip()] if part
+    )
     prompt = EDIT_REVIEW_USER_TEMPLATE.format(
-        request=state.get("textPrompt") or "",
+        request=review_request,
         plan=intent.get("plan") or "(无)",
         checks=_checks_text(intent),
         changed="\n".join(f"- {p}" for p in changed) or "(无)",

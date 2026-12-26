@@ -28,6 +28,7 @@ TOP_K_RESULTS = 3
 class KnowledgeState(TypedDict, total=False):
     messages: list
     question: str
+    skillPrompt: str
     docId: str
     docName: str
     docIds: list[str]
@@ -430,6 +431,7 @@ async def kb_integrate_node(state: KnowledgeState) -> dict:
 
 【用户原始问题】
 {question}
+{str(state.get("skillPrompt") or "").strip()}
 
 【语义优化后的检索问题】
 {expanded}

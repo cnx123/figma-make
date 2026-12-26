@@ -2,7 +2,8 @@
 import { API_BASE_URL, SSE_CONFIG } from '@/constants/config';
 import type {
   ChatMessage, ConversationRecord, ConversationSummary, KnowledgeDocument,
-  KnowledgeDocumentsResponse, KnowledgeSelection, ProjectVersion, StreamEvent,
+  KnowledgeDocumentsResponse, KnowledgeSelection, ProjectVersion, Skill, SkillPayload,
+  SkillSelection, StreamEvent,
 } from '@/types';
 
 export async function streamChat(
@@ -12,6 +13,7 @@ export async function streamChat(
   signal?: AbortSignal,
   files?: Record<string, string>,
   knowledge?: KnowledgeSelection[],
+  skills?: SkillSelection[],
 ): Promise<void> {
   const response = await fetch(`${API_BASE_URL}/api/chat`, {
     method: 'POST',
@@ -24,6 +26,12 @@ export async function streamChat(
         ? {
             knowledgeDocIds: knowledge.map((item) => item.docId),
             knowledgeDocNames: knowledge.map((item) => item.docName),
+          }
+        : {}),
+      ...(skills?.length
+        ? {
+            skillIds: skills.map((item) => item.skillId),
+            skillNames: skills.map((item) => item.skillName),
           }
         : {}),
     }),
@@ -238,5 +246,56 @@ export async function deleteKnowledgeDocument(id: string): Promise<void> {
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
     throw new Error(detail.detail ?? `删除文档失败: ${response.status}`);
+  }
+}
+
+/** 技能列表 (内置 + 自定义) */
+export async function fetchSkills(): Promise<Skill[]> {
+  const response = await fetch(`${API_BASE_URL}/api/skills`);
+  if (!response.ok) throw new Error(`获取技能列表失败: ${response.status}`);
+  const data = await response.json();
+  return Array.isArray(data.skills) ? data.skills : [];
+}
+
+/** 新建自定义技能 (保存常用模板步骤, 之后可一键复用) */
+export async function createSkill(payload: SkillPayload): Promise<Skill> {
+  const response = await fetch(`${API_BASE_URL}/api/skills`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `新建技能失败: ${response.status}`);
+  }
+  const data = await response.json();
+  if (!data.skill) throw new Error('新建技能失败：后端未返回技能信息');
+  return data.skill as Skill;
+}
+
+/** 更新自定义技能 (内置技能不可修改) */
+export async function updateSkill(id: string, payload: SkillPayload): Promise<Skill> {
+  const response = await fetch(`${API_BASE_URL}/api/skills/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `保存技能失败: ${response.status}`);
+  }
+  const data = await response.json();
+  if (!data.skill) throw new Error('保存技能失败：后端未返回技能信息');
+  return data.skill as Skill;
+}
+
+/** 删除自定义技能 (内置技能不可删除) */
+export async function deleteSkill(id: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/skills/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `删除技能失败: ${response.status}`);
   }
 }

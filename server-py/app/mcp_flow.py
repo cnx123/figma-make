@@ -44,6 +44,7 @@ logger = logging.getLogger("server.mcp_flow")
 class McpState(TypedDict, total=False):
     messages: list
     textPrompt: str
+    skillPrompt: str
     imagePaths: list[str]
     designIR: dict
     designParse: dict
@@ -734,8 +735,10 @@ async def code_plan_node(state: McpState) -> dict:
                 button_count = len(row)
                 break
     card_id_list = " / ".join(c["id"] for c in cards) or "无"
+    skill_block = str(state.get("skillPrompt") or "").strip()
     human_prompt = f"""【用户需求】
 {state.get("textPrompt") or "精准还原设计稿"}
+{skill_block}
 
 【页面结构伪代码 — 唯一布局规范】
 {layout_brief}
@@ -1081,7 +1084,10 @@ async def code_gen_node(state: McpState) -> dict:
     design_ir = state.get("designIR") or {}
     layout_brief = design_ir.get("layoutBrief") or ""
     ir_json = _compact_ir(design_ir)
-    user_prompt = state.get("textPrompt") or ""
+    # 选中技能时: 把技能的专业流程提示词附在用户需求后面, 传给每个文件的代码生成提示词
+    user_prompt = "\n".join(
+        part for part in [state.get("textPrompt") or "", str(state.get("skillPrompt") or "").strip()] if part
+    )
 
     # cardId -> 组件名 (模型给的映射, 组件名必须是实际存在的文件)
     available = {f["path"].rsplit("/", 1)[-1].replace(".vue", "") for f in files_spec}

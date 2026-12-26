@@ -37,26 +37,33 @@ def format_acceptance_criteria(criteria: list | None) -> str:
 
 
 def state_user_request(state: dict) -> str:
-    """读取当前请求的用户原始需求: 优先 textPrompt，其次最后一条用户消息"""
+    """读取当前请求的用户原始需求: 优先 textPrompt，其次最后一条用户消息；
+    若本轮选中了技能, 把技能的专业流程提示词块一并附在需求后面 (各节点共用)。"""
     text_prompt = state.get("textPrompt")
+    text = ""
     if text_prompt:
-        return str(text_prompt)
-    for message in reversed(state.get("messages") or []):
-        content = getattr(message, "content", None)
-        if content is None and isinstance(message, dict):
-            content = message.get("content")
-        if not content:
-            continue
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, dict):
-                    parts.append(str(item.get("text") or ""))
-                else:
-                    parts.append(str(item))
-            content = " ".join(parts)
-        return str(content)
-    return ""
+        text = str(text_prompt)
+    else:
+        for message in reversed(state.get("messages") or []):
+            content = getattr(message, "content", None)
+            if content is None and isinstance(message, dict):
+                content = message.get("content")
+            if not content:
+                continue
+            if isinstance(content, list):
+                parts: list[str] = []
+                for item in content:
+                    if isinstance(item, dict):
+                        parts.append(str(item.get("text") or ""))
+                    else:
+                        parts.append(str(item))
+                content = " ".join(parts)
+            text = str(content)
+            break
+    skill_prompt = str(state.get("skillPrompt") or "").strip()
+    if skill_prompt:
+        text = f"{text}\n{skill_prompt}" if text else skill_prompt
+    return text
 
 
 # ==================== 基础扫描工具 ====================

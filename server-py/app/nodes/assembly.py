@@ -7,7 +7,12 @@ from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from ..code_cleaner import clean_files, dedupe_duplicate_headers, layout_warnings
+from ..code_cleaner import (
+    clean_files,
+    dedupe_duplicate_headers,
+    ensure_app_error_recovery,
+    layout_warnings,
+)
 from ..config import TEMPLATE_DIR
 from ..dependency_builder import build_package_json, read_template_package_json, scan_dependencies
 from ..llm import get_structured_model
@@ -336,6 +341,9 @@ async def post_process_node(state: dict) -> dict:
             files, header_notes = dedupe_duplicate_headers(files)
             for path, notes in header_notes.items():
                 dedupe_report.setdefault(path, []).extend(notes)
+        files, app_notes = ensure_app_error_recovery(files)
+        for path, notes in app_notes.items():
+            dedupe_report.setdefault(path, []).extend(notes)
         layout_issues = layout_warnings(files)
     except Exception as error:  # noqa: BLE001
         logger.exception("[PostProcess] 代码去重失败, 已跳过: %s", error)

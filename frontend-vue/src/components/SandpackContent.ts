@@ -101,6 +101,9 @@ export default defineComponent({
             style: { height: '100%' },
             showOpenInCodeSandbox: false,
             showRefreshButton: true,
+            // 沙箱运行时由同源本地托管在 /sandpack/ (见 vite-plugin-sandpack-local.ts),
+            // SandpackPreview 默认 startRoute 为 "/", 会把 iframe 指向站点根路径(页面自身), 这里显式修正
+            startRoute: '/sandpack/',
           }),
         ]),
         h('div', { class: viewMode.value === 'code' ? 'h-full' : 'hidden' }, [

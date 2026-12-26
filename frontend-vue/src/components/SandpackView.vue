@@ -29,14 +29,23 @@ onMounted(async () => {
 const files = computed(() => {
   if (!generatedFiles.value) return sandpackStore.templateFiles;
   const merged = { ...sandpackStore.templateFiles, ...generatedFiles.value };
-  // 已生成真实页面时, 剔除模板欢迎页 (后端已移除, 但模板合并会再次带入)
-  const hasPages = Object.keys(generatedFiles.value).some((p) => p.startsWith('/src/pages/'));
-  if (hasPages) delete merged['/src/pages/Welcome.vue'];
+  const generatedPaths = Object.keys(generatedFiles.value);
+  // 已生成项目自带的 Welcome.vue (例如生成中断时保留的模板页) 不能被误删:
+  // 只有「生成了其它页面且没有自带 Welcome.vue」时, 才剔除模板欢迎页,
+  // 否则 router.ts 仍 import './pages/Welcome.vue' 会报 Could not find module
+  const hasOwnWelcome = generatedPaths.includes('/src/pages/Welcome.vue');
+  const hasOtherPages = generatedPaths.some(
+    (p) => p.startsWith('/src/pages/') && p !== '/src/pages/Welcome.vue',
+  );
+  if (!hasOwnWelcome && hasOtherPages) delete merged['/src/pages/Welcome.vue'];
   return merged;
 });
 
 const options = {
   externalResources: ['https://cdn.tailwindcss.com'],
+  // 沙箱运行时改为同源本地托管 (见 vite-plugin-sandpack-local.ts),
+  // 避免每次编译都从 unpkg/cdnjs 拉取 typescript.js 失败导致预览报错
+  bundlerURL: `${window.location.origin}/sandpack/`,
   activeFile: '/src/App.vue',
   visibleFiles: ['/src/App.vue', '/src/main.ts', '/src/router.ts', '/src/styles.css'],
   recompileMode: 'immediate' as const,

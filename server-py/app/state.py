@@ -15,6 +15,8 @@ class GraphState(TypedDict, total=False):
     messages: Annotated[list, operator.add]
     mockConfig: dict[str, bool]
     textPrompt: str
+    # 已启用技能拼成的专业流程提示词块 (未选技能时为空)
+    skillPrompt: str
     analysis: dict | None
     skipGeneration: bool
     intent: dict | None

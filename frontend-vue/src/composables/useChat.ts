@@ -7,7 +7,7 @@ import { uuid } from '@/utils/uuid';
 import { useProject } from '@/composables/useProject';
 import { saveCurrentConversation } from '@/composables/useConversations';
 import { MCP_NEXT_STEP_MAP, EDIT_NEXT_STEP_MAP, KNOWLEDGE_NEXT_STEP_MAP, NEXT_STEP_MAP, STEP_DEFINITIONS, getPhaseByNode, looksLikeNewBuild } from '@/constants/chat';
-import type { ChatMessage, KnowledgeSelection, MessageAttachment } from '@/types';
+import type { ChatMessage, KnowledgeSelection, MessageAttachment, SkillSelection } from '@/types';
 
 function getThoughtDetails(
   type: string,
@@ -36,6 +36,7 @@ export function useChat() {
     content: string,
     attachments?: MessageAttachment[],
     knowledge?: KnowledgeSelection[],
+    skills?: SkillSelection[],
   ) {
     if (chatStore.isLoading) return;
 
@@ -148,10 +149,16 @@ export function useChat() {
 
         if (type === 'error') {
           const payload = data as { message?: string };
+          const rawMessage = payload?.message || '未知错误';
+          const message = /402|insufficient balance/i.test(rawMessage)
+            ? `DeepSeek 账户余额不足，请充值或更换 API Key 后重试（${rawMessage}）`
+            : rawMessage;
+          // 报错时把尚未完成的步骤一并收敛为失败, 避免显示「流程已结束，未收到该步骤结果」
+          chatStore.settlePendingThoughts(assistantId, message);
           chatStore.addThought(assistantId, {
             key: `error-${Date.now()}`,
             title: '发生错误',
-            description: payload?.message || '未知错误',
+            description: message,
             status: 'error',
           });
           return;
@@ -205,7 +212,7 @@ export function useChat() {
         // 多次 files 推送 (组装/后处理/运行检查) 容易在编译中或报错态被丢弃,
         // 导致首次生成后预览仍是旧页面/空白, 必须手动点预览刷新。
         // 这里在验证结束统一强制重挂载一次, 用最终文件重新初始化预览, 保证自动显示最新网站。
-        if (type === 'verify') {
+        if (type === 'verify' || type === 'selfCheck') {
           sandpackStore.requestRemount();
         }
         const stepFailed = (type === 'verify' || type === 'selfCheck' || type === 'requirementCheck')
@@ -248,7 +255,7 @@ export function useChat() {
             status: 'pending',
           });
         }
-      }, undefined, filesPayload, knowledge);
+      }, undefined, filesPayload, knowledge, skills);
     } catch (error) {
       // 请求中断 (如隧道超时) 时把当前 pending 步骤收敛掉, 防止停留在转圈状态
       chatStore.settlePendingThoughts(assistantId, '请求中断，未收到该步骤结果');

@@ -48,7 +48,8 @@ def check(name: str, fn) -> None:
 IMPORT_CHECKS = {
     "app.code_cleaner": ["clean_file", "clean_files", "layout_warnings", "_dedupe_routes", "_dedupe_named_arrays"],
     "app.runtime_verifier": ["verify_and_fix", "BuildDiagnosis", "_diagnose", "_normalize_router", "_drop_route"],
-    "app.edit_flow": ["edit_agent"],
+    "app.edit_flow": ["edit_agent", "post_process_node"],
+    "app.routers.conversations": ["get_conversation_api"],
     "app.memory_store": ["load_memory", "merge_memory"],
     "app.nodes.assembly": ["post_process_node"],
 }
@@ -198,6 +199,48 @@ def check_single_page_chrome() -> str:
     if "<header" in kept["/src/pages/HomePage.vue"] or "AppHeader" in kept["/src/pages/HomePage.vue"]:
         raise AssertionError("Layout 已有头部时页面内重复头部未裁掉")
     return "默认裁掉头部壳层组件, 显式要求时保留且全局只渲染一次"
+
+
+# ------------------------------------------------- 4.1 App.vue 错误边界自动恢复
+def check_app_error_recovery() -> str:
+    from app.code_cleaner import ensure_app_error_recovery
+
+    legacy = (
+        '<script setup lang="ts">\nimport { ref, onErrorCaptured } from "vue";\n'
+        'import { RouterView } from "vue-router";\nconst hasError = ref(false);\n'
+        'const errorMessage = ref("");\nonErrorCaptured((err) => { hasError.value = true; '
+        'errorMessage.value = err instanceof Error ? err.message : String(err); return false; });\n'
+        'const reload = () => window.location.reload();\n</script>\n'
+        '<template><div v-if="hasError"><h2>应用遇到了问题</h2>{{ errorMessage }}</div>'
+        '<RouterView v-else /></template>\n'
+    )
+    custom = '<template><main>自定义入口</main></template>\n'
+    files = {"/src/App.vue": legacy, "/src/pages/Home.vue": PAGE_PLAIN}
+    updated, notes = ensure_app_error_recovery(files)
+    app = updated["/src/App.vue"]
+    if "AUTO_RETRY_LIMIT" not in app or "retryKey" not in app or "重试" not in app:
+        raise AssertionError("旧版错误边界未升级为可自动恢复版本")
+    if "import.meta" in app:
+        raise AssertionError("App.vue 含 import.meta，会破坏 Sandpack 浏览器内编译")
+    if notes.get("/src/App.vue") is None:
+        raise AssertionError("升级 App.vue 未产生变更记录")
+    if updated["/src/pages/Home.vue"] != PAGE_PLAIN:
+        raise AssertionError("升级 App.vue 时改到了其它文件")
+
+    custom_updated, custom_notes = ensure_app_error_recovery({"/src/App.vue": custom})
+    if custom_updated["/src/App.vue"] != custom or custom_notes:
+        raise AssertionError("误改了用户自定义 App.vue")
+    again, again_notes = ensure_app_error_recovery({"/src/App.vue": app})
+    if again["/src/App.vue"] != app or again_notes:
+        raise AssertionError("已升级的 App.vue 被重复改写")
+
+    broken = legacy.replace("</script>", "if (import.meta.hot) { import.meta.hot.on('vite:afterUpdate', () => {}); }\n</script>")
+    fixed_broken, broken_notes = ensure_app_error_recovery({"/src/App.vue": broken})
+    if "import.meta" in fixed_broken["/src/App.vue"] or "AUTO_RETRY_LIMIT" not in fixed_broken["/src/App.vue"]:
+        raise AssertionError("含 import.meta 的旧版 App.vue 未被修复")
+    if not broken_notes:
+        raise AssertionError("修复含 import.meta 的 App.vue 未产生变更记录")
+    return "旧模板升级, 含 import.meta 版本被修复, 自定义 App.vue 保持原样且幂等"
 
 
 # ------------------------------------------------------- 5. postProcess 不抛错
@@ -368,6 +411,7 @@ def main() -> int:
     check("去重规则", check_cleaner)
     check("postProcess 稳定性", check_post_process)
     check("单页壳层裁剪", check_single_page_chrome)
+    check("App.vue 错误边界自动恢复", check_app_error_recovery)
     check("修改自测规则", check_self_test)
     if args.fast:
         RESULTS.append(("真实构建", True, "已跳过(--fast)"))

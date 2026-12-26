@@ -613,6 +613,35 @@ def sanitize_vue_template(content: str) -> tuple[str, list[str]]:
     return updated, [f"移除模板表达式中的 TypeScript 语法 {total} 处"]
 
 
+def ensure_app_error_recovery(files: dict[str, str]) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """把模板旧版「永久锁死」的错误边界升级为可自动恢复版本。
+
+    旧版 App.vue 捕获到页面瞬时错误后只会设置 hasError=true，后续热更新/路由切换都不会清除，
+    导致代码已经修好、修改自测也通过，预览仍一直停在“应用遇到了问题”。
+    只替换具备旧模板特征且尚未包含自动恢复逻辑的 App.vue，不改用户自定义 App.vue。
+    """
+    app_path = "/src/App.vue"
+    content = files.get(app_path)
+    if not content:
+        return files, {}
+    if "应用遇到了问题" not in content or "onErrorCaptured" not in content:
+        return files, {}
+    # 新版模板用纯 Vue 定时自动重试，不使用 import.meta（Sandpack 浏览器编译器不支持）
+    if "AUTO_RETRY_LIMIT" in content and "import.meta" not in content:
+        return files, {}
+    try:
+        from .config import TEMPLATE_DIR
+
+        template_app = (TEMPLATE_DIR / "src" / "App.vue").read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        return files, {}
+    if "AUTO_RETRY_LIMIT" not in template_app or "import.meta" in template_app:
+        return files, {}
+    updated = dict(files)
+    updated[app_path] = template_app
+    return updated, {app_path: ["升级错误边界：自动重试 + 路由切换恢复，兼容浏览器内编译"]}
+
+
 def layout_warnings(files: dict[str, str]) -> list[str]:
     """布局一致性提醒: 页面是否漏挂公共壳层 (SideNav / TopBar)"""
     warnings: list[str] = []

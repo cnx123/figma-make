@@ -4,6 +4,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..code_cleaner import ensure_app_error_recovery
 from ..conversation_store import (
     delete_conversation,
     get_conversation,
@@ -33,6 +34,29 @@ def _check_id(conv_id: str) -> None:
         raise HTTPException(status_code=400, detail="非法的对话 ID")
 
 
+def _sanitize_record(record: dict) -> dict:
+    """加载历史对话时自动修复旧模板 App.vue（含 import.meta / 错误边界不恢复等问题）"""
+    try:
+        files = record.get("files")
+        if isinstance(files, dict):
+            updated, notes = ensure_app_error_recovery(files)
+            if notes:
+                record["files"] = updated
+        versions = record.get("versions")
+        if isinstance(versions, list):
+            for version in versions:
+                if not isinstance(version, dict):
+                    continue
+                vfiles = version.get("files")
+                if isinstance(vfiles, dict):
+                    updated, notes = ensure_app_error_recovery(vfiles)
+                    if notes:
+                        version["files"] = updated
+    except Exception as error:  # noqa: BLE001
+        logger.warning("修复历史对话 App.vue 失败 (不影响加载): %s", error)
+    return record
+
+
 @router.get("/api/conversations")
 async def list_conversations_api() -> dict:
     return {"conversations": list_conversations()}
@@ -44,7 +68,7 @@ async def get_conversation_api(conv_id: str) -> dict:
     record = get_conversation(conv_id)
     if not record:
         raise HTTPException(status_code=404, detail="对话不存在")
-    return record
+    return _sanitize_record(record)
 
 
 @router.put("/api/conversations/{conv_id}")

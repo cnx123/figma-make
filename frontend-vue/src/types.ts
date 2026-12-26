@@ -128,6 +128,31 @@ export interface KnowledgeSelection {
   docName: string;
 }
 
+/** 技能: 提前封装好的专业流程提示词, 选中后由后端注入各工作流提示词反复复用 */
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  icon: string;
+  prompt: string;
+  builtin: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 聊天框选中的单个技能 (可多选, 随消息发给后端) */
+export interface SkillSelection {
+  skillId: string;
+  skillName: string;
+}
+
+export interface SkillPayload {
+  name: string;
+  description: string;
+  prompt: string;
+  icon?: string;
+}
+
 export interface KnowledgeDocumentsResponse {
   documents: KnowledgeDocument[];
   total: number;

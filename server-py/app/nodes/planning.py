@@ -66,12 +66,18 @@ async def analysis_node(state: dict) -> dict:
 
     messages: list = []
     raw_messages = state.get("messages") or []
+    # 选中的技能: 专业流程提示词随用户需求一起给到需求分析, 让验收标准覆盖技能里的流程要求
+    skill_prompt = str(state.get("skillPrompt") or "").strip()
     if raw_messages:
         last = raw_messages[-1]
         content = last.get("content") if isinstance(last, dict) else getattr(last, "content", "")
         text = content if isinstance(content, str) and content.strip() else "用户上传了附件"
+        if skill_prompt:
+            text = f"{text}\n{skill_prompt}"
         role = last.get("role") if isinstance(last, dict) else getattr(last, "role", "user")
         messages = [HumanMessage(content=text) if role == "user" else AIMessage(content=text)]
+    elif skill_prompt:
+        messages = [HumanMessage(content=skill_prompt)]
 
     logger.info("📋 [AnalysisNode] 一次调用完成需求分析 + 产品意图 + 验收标准")
     model = get_structured_model(Analysis)

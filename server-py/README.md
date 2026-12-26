@@ -69,17 +69,22 @@ DeepSeek Flash 识图   DeepSeek       DeepSeek 并行     复用主流程组装
 - **一次调用合并 analysis/intent**：`analysisNode` 同时产出需求分析、产品意图 `intent` 和
   3~6 条 `acceptanceCriteria`（页面/功能/交互/玩法/关键文案/视觉要求），后续能力规划、
   页面/组件/布局/router 生成都会带上验收项，避免偏离用户原始需求。
-- **全量需求验收**：把用户原始需求 + acceptanceCriteria + 项目代码快照（router/页面/组件完整代码，
-  其余文件导出摘要）交给 DeepSeek 逐条核对，只报有代码证据的 blocker/major 缺口（写错业务、
-  缺页面/交互不可用/占位假按钮等）。
-- **最小定向修复 + 复验**：缺口只修涉及文件（最多 3 个），保留现有组件接口/路由/无关代码，
-  最多 `VERIFY_REQUIREMENT_ROUNDS`（默认 2）轮，每轮修完重新验收；修复文件通过 `files` 事件
-  回推前端，最终由 `verifyNode` 真跑 `vite build` 兜底。异常/超时会降级为跳过验收，不阻塞生成。
+- **全量需求验收（提速）**：把用户原始需求 + acceptanceCriteria + 项目代码快照（router/页面/
+  数据/composables/组件优先给去掉样式类后的压缩代码，其余给交互摘要，总量 60K 字符严格封顶）
+  交给 DeepSeek 逐条核对，只报有代码证据的 blocker/major 缺口（写错业务、缺页面/交互不可用/占位假按钮等）。
+- **最小定向修复 + 小 prompt 定向复审**：缺口只修涉及文件（最多 3 个），保留现有组件接口/路由/无关代码；
+  修完只把「原缺口 + 修复后文件」发给模型做定向复审（通常 1~3 秒），不再重复全量验收。
+  仍有缺口则继续下一轮，最多 `VERIFY_REQUIREMENT_ROUNDS`（默认 2）轮；修复文件通过 `files` 事件
+  回推前端，最终由 `verifyNode` 真跑 `vite build` 兜底。
+- **不再整体超时跳过**：每次模型调用单独限时（`REQUIREMENT_CHECK_TIMEOUT_SEC`，默认 90 秒）并重试，
+  超时只重试该次调用（首轮重试自动改用更紧凑快照），整个节点必须拿到明确验收结论；模型调用持续失败时
+  标记验收失败并重试整段，而不是伪装成「通过/跳过」。
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
 | `REQUIREMENT_CHECK_ENABLED` | `1` | 设为 `0` 关闭需求验收节点 |
 | `VERIFY_REQUIREMENT_ROUNDS` | `2` | 需求缺口定向修复最多轮数（0~3） |
+| `REQUIREMENT_CHECK_TIMEOUT_SEC` | `90` | 单次模型调用超时（秒，20~180），超时自动重试而非跳过 |
 
 ### 运行检查 (verify) 说明
 

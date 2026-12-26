@@ -10,6 +10,7 @@ import { useHistoryStore } from '@/stores/history';
 import { useConversations } from '@/composables/useConversations';
 import ConversationList from '@/components/ConversationList.vue';
 import KnowledgePanel from '@/components/KnowledgePanel.vue';
+import SkillsPanel from '@/components/SkillsPanel.vue';
 
 type SidebarView = 'menu' | 'history' | 'skills' | 'knowledge';
 
@@ -25,7 +26,7 @@ const historyStore = useHistoryStore();
 const { startNewConversation, refreshHistory } = useConversations();
 
 const view = ref<SidebarView>('menu');
-const subTitle = computed(() => (view.value === 'history' ? '历史对话' : '技能'));
+const subTitle = computed(() => '历史对话');
 
 function handleClose() {
   emit('close');
@@ -43,7 +44,7 @@ function openView(next: Exclude<SidebarView, 'menu'>) {
 function handleKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape' || !props.open) return;
   // 知识库弹窗/删除确认打开时, Esc 交给弹窗自己处理, 不关闭整个侧边栏
-  if (document.querySelector('[data-knowledge-modal], [data-knowledge-delete-modal], [data-conversation-delete-modal]')) return;
+  if (document.querySelector('[data-knowledge-modal], [data-knowledge-delete-modal], [data-skill-modal], [data-skill-delete-modal], [data-conversation-delete-modal]')) return;
   handleClose();
 }
 
@@ -162,7 +163,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
         </template>
 
         <!-- 子视图: 历史对话 / 技能 / 知识库 -->
-        <template v-else-if="view !== 'knowledge'">
+        <template v-else-if="view === 'history'">
           <div class="flex shrink-0 items-center justify-between border-b border-gray-100 px-3 py-2.5">
             <div class="flex items-center gap-1.5">
               <button
@@ -178,7 +179,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
               <span class="text-sm font-semibold text-gray-900">{{ subTitle }}</span>
             </div>
             <button
-              v-if="view === 'history'"
               type="button"
               class="rounded-md p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-800 disabled:opacity-50"
               :disabled="historyStore.loading"
@@ -190,23 +190,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
           </div>
 
           <!-- 历史对话列表 -->
-          <ConversationList v-if="view === 'history'" data-testid="sidebar-history-list" @loaded="handleClose" />
-
-          <!-- 技能 -->
-          <div
-            v-else
-            class="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
-            data-testid="sidebar-skills-panel"
-          >
-            <div class="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-50 text-indigo-500">
-              <Sparkles :size="22" />
-            </div>
-            <p class="text-sm font-medium text-gray-700">暂无可用技能</p>
-            <p class="text-xs leading-relaxed text-gray-400">
-              接入后的技能会展示在这里，可以直接应用到当前对话中。
-            </p>
-          </div>
+          <ConversationList data-testid="sidebar-history-list" @loaded="handleClose" />
         </template>
+
+        <!-- 技能 (独立头部: 右侧带「新建技能」按钮) -->
+        <SkillsPanel v-else-if="view === 'skills'" @back="view = 'menu'" />
 
         <!-- 知识库 (独立头部: 右侧带「添加知识库」按钮) -->
         <KnowledgePanel v-else @back="view = 'menu'" />

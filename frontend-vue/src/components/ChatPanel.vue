@@ -11,16 +11,19 @@ import { useChat } from '@/composables/useChat';
 import { useChatStore } from '@/stores/chat';
 import { useSandpackStore } from '@/stores/sandpack';
 import {
-  fetchKnowledgeDocuments, fetchSpeechStatus, transcribeSpeech, uploadImage,
+  fetchKnowledgeDocuments, fetchSkills, fetchSpeechStatus, transcribeSpeech, uploadImage,
 } from '@/services/api';
 import { useConversations, saveCurrentConversation } from '@/composables/useConversations';
 import { useSpeechRecorder } from '@/composables/useSpeechRecorder';
 import { uuid } from '@/utils/uuid';
+import { resolveSkillIcon } from '@/constants/skills';
 import ThoughtChain from '@/components/ThoughtChain.vue';
 import VersionCard from '@/components/VersionCard.vue';
 import ChatAvatar from '@/components/ChatAvatar.vue';
 import StreamingText from '@/components/StreamingText.vue';
-import type { KnowledgeDocument, KnowledgeSelection, ProjectVersion } from '@/types';
+import type {
+  KnowledgeDocument, KnowledgeSelection, ProjectVersion, Skill, SkillSelection,
+} from '@/types';
 
 const { messages, isLoading, sendMessage } = useChat();
 const { openHistory, startNewConversation } = useConversations();
@@ -55,6 +58,7 @@ const VOICE_BARS = [12, 22, 16, 30, 20, 34, 24, 16, 30, 20, 12];
 const openPopover = ref<'skills' | 'knowledge' | null>(null);
 const toolbarRef = ref<HTMLDivElement | null>(null);
 const knowledgePopoverRef = ref<HTMLDivElement | null>(null);
+const skillsPopoverRef = ref<HTMLDivElement | null>(null);
 const kbDocuments = ref<KnowledgeDocument[]>([]);
 const kbLoading = ref(false);
 const kbError = ref('');
@@ -62,6 +66,15 @@ const kbError = ref('');
 // draftKnowledge = 弹框里正在勾选、尚未点「完成」的临时选择（不展示在输入框）
 const selectedKnowledge = ref<KnowledgeSelection[]>([]);
 const draftKnowledge = ref<KnowledgeSelection[]>([]);
+
+// 技能: 提前封装好的专业流程提示词, 单选; 新建/管理入口在左侧栏「技能」面板
+const skillList = ref<Skill[]>([]);
+const skillsLoading = ref(false);
+const skillsError = ref('');
+// selectedSkills = 已点击「完成」生效的选择 (展示在输入框内并随消息发送)
+// draftSkills = 弹框里正在勾选、尚未点「完成」的临时选择
+const selectedSkills = ref<SkillSelection[]>([]);
+const draftSkills = ref<SkillSelection[]>([]);
 
 const assistantMessages = computed(() => messages.value.filter((m) => m.role === 'assistant'));
 
@@ -154,6 +167,9 @@ function handleSend() {
     selectedKnowledge.value.length > 0
       ? selectedKnowledge.value.map((item) => ({ ...item }))
       : undefined,
+    selectedSkills.value.length > 0
+      ? selectedSkills.value.map((item) => ({ ...item }))
+      : undefined,
   );
   attachedFiles.value = [];
   inputValue.value = '';
@@ -239,6 +255,7 @@ function handleNewConversation() {
   if (isTranscribing.value) return;
   if (startNewConversation()) {
     selectedKnowledge.value = [];
+    selectedSkills.value = [];
     closePopover();
   }
 }
@@ -263,15 +280,36 @@ async function loadKbDocuments() {
 function closePopover() {
   openPopover.value = null;
   draftKnowledge.value = [];
+  draftSkills.value = [];
 }
 
-function toggleSkillsPopover() {
+async function loadSkills() {
+  skillsLoading.value = true;
+  skillsError.value = '';
+  try {
+    const list = await fetchSkills();
+    skillList.value = list;
+    // 已选中的技能被删除了 -> 只移除失效的选中项, 保留仍然存在的
+    const validIds = new Set(list.map((s) => s.id));
+    selectedSkills.value = selectedSkills.value.filter((item) => validIds.has(item.skillId));
+    draftSkills.value = draftSkills.value.filter((item) => validIds.has(item.skillId));
+  } catch (error) {
+    skillsError.value = error instanceof Error ? error.message : '获取技能列表失败';
+  } finally {
+    skillsLoading.value = false;
+  }
+}
+
+async function toggleSkillsPopover() {
   if (openPopover.value === 'skills') {
     closePopover();
     return;
   }
   openPopover.value = 'skills';
   draftKnowledge.value = [];
+  // 打开弹框时用「已生效的选择」初始化草稿，未点完成前不改动输入框展示
+  draftSkills.value = selectedSkills.value.map((item) => ({ ...item }));
+  await loadSkills();
 }
 
 async function toggleKnowledgePopover() {
@@ -280,9 +318,35 @@ async function toggleKnowledgePopover() {
     return;
   }
   openPopover.value = 'knowledge';
+  draftSkills.value = [];
   // 打开弹框时用「已生效的选择」初始化草稿，未点完成前不改动输入框展示
   draftKnowledge.value = selectedKnowledge.value.map((item) => ({ ...item }));
   await loadKbDocuments();
+}
+
+function isDraftSkillSelected(skillId: string): boolean {
+  return draftSkills.value.some((item) => item.skillId === skillId);
+}
+
+function toggleSkill(skill: Skill) {
+  // 技能只能单选: 再次点击已选中的技能取消选择, 否则替换为当前点击的技能
+  if (isDraftSkillSelected(skill.id)) {
+    draftSkills.value = [];
+  } else {
+    draftSkills.value = [{ skillId: skill.id, skillName: skill.name }];
+  }
+}
+
+function handleSkillsDone() {
+  // 点击「完成」才把弹框里的选择提交到输入框
+  selectedSkills.value = draftSkills.value.map((item) => ({ ...item }));
+  closePopover();
+  void nextTick(() => textareaRef.value?.focus());
+}
+
+function removeSkill(skillId: string) {
+  selectedSkills.value = selectedSkills.value.filter((item) => item.skillId !== skillId);
+  draftSkills.value = draftSkills.value.filter((item) => item.skillId !== skillId);
 }
 
 function isDraftKnowledgeSelected(docId: string): boolean {
@@ -330,7 +394,15 @@ function clearKnowledge() {
 
 function handleClickOutsideToolbar(event: MouseEvent) {
   const target = event.target as Node;
-  if (toolbarRef.value?.contains(target) || knowledgePopoverRef.value?.contains(target)) return;
+  // 技能新建/编辑弹窗挂在 body 上, 在弹窗内操作时不关闭技能选择弹框
+  if (document.querySelector('[data-skill-modal]')) return;
+  if (
+    toolbarRef.value?.contains(target) ||
+    knowledgePopoverRef.value?.contains(target) ||
+    skillsPopoverRef.value?.contains(target)
+  ) {
+    return;
+  }
   closePopover();
 }
 
@@ -352,11 +424,12 @@ watch(speechDurationMs, (ms) => {
   }
 });
 
-// 新建 / 切换 / 删除历史对话后, 清空当前选中的知识库
+// 新建 / 切换 / 删除历史对话后, 清空当前选中的知识库与技能
 watch(
   () => chatStore.currentProjectId,
   () => {
     selectedKnowledge.value = [];
+    selectedSkills.value = [];
     closePopover();
   },
 );
@@ -464,8 +537,110 @@ function handleRollback(version: ProjectVersion) {
       </div>
     </div>
 
-    <!-- 输入区 (relative: 知识库弹框以此为定位基准, 与输入框同宽悬浮在上方) -->
+    <!-- 输入区 (relative: 技能/知识库弹框以此为定位基准, 与输入框同宽悬浮在上方) -->
     <div class="relative shrink-0 p-2">
+      <!-- 技能悬浮弹框: 与知识库弹框效果一致, 宽度与输入框一致, 悬浮在输入区域上方 -->
+      <Transition
+        enter-active-class="transition-all duration-150"
+        enter-from-class="translate-y-2 opacity-0"
+        leave-active-class="transition-all duration-100"
+        leave-to-class="translate-y-2 opacity-0"
+      >
+        <div
+          v-if="openPopover === 'skills'"
+          ref="skillsPopoverRef"
+          data-testid="skills-popover"
+          class="absolute bottom-full left-2 right-2 z-40 mb-2 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl"
+        >
+          <div class="flex items-center border-b border-gray-100 px-3 py-2.5">
+            <span class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
+              <Sparkles :size="14" class="text-indigo-600" />
+              选择技能
+            </span>
+          </div>
+          <div
+            v-if="skillsLoading && skillList.length === 0"
+            class="flex items-center justify-center gap-2 px-3 py-8 text-xs text-gray-400"
+          >
+            <Loader2 :size="13" class="animate-spin" /> 正在加载...
+          </div>
+          <div v-else-if="skillsError" class="px-3 py-4 text-center text-xs text-red-500">
+            {{ skillsError }}
+            <button type="button" class="ml-1 text-indigo-600 hover:underline" @click="loadSkills">
+              重试
+            </button>
+          </div>
+          <div
+            v-else-if="skillList.length === 0"
+            class="px-3 py-6 text-center text-xs leading-relaxed text-gray-400"
+          >
+            暂无可用技能<br />
+            可在左侧栏「技能」中新建自定义技能
+          </div>
+          <div v-else class="max-h-64 overflow-y-auto p-1.5">
+            <button
+              v-for="skill in skillList"
+              :key="skill.id"
+              type="button"
+              data-testid="skill-option"
+              :aria-pressed="isDraftSkillSelected(skill.id)"
+              :class="[
+                'flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors',
+                isDraftSkillSelected(skill.id)
+                  ? 'bg-indigo-50 text-indigo-700'
+                  : 'text-gray-700 hover:bg-gray-50',
+              ]"
+              @click="toggleSkill(skill)"
+            >
+              <span
+                :class="[
+                  'mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg',
+                  isDraftSkillSelected(skill.id)
+                    ? 'bg-indigo-100 text-indigo-600'
+                    : 'bg-gray-100 text-gray-500',
+                ]"
+              >
+                <component :is="resolveSkillIcon(skill.icon)" :size="14" />
+              </span>
+              <span class="min-w-0 flex-1">
+                <span class="flex items-center gap-1.5">
+                  <span class="truncate font-medium">{{ skill.name }}</span>
+                  <span class="shrink-0 rounded bg-gray-100 px-1 py-px text-[10px] font-normal text-gray-500">
+                    {{ skill.builtin ? '内置' : '自定义' }}
+                  </span>
+                </span>
+                <span class="mt-0.5 block truncate text-[11px] font-normal text-gray-400">
+                  {{ skill.description || '暂无描述' }}
+                </span>
+              </span>
+              <span
+                :class="[
+                  'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors',
+                  isDraftSkillSelected(skill.id)
+                    ? 'border-indigo-600 bg-indigo-600 text-white'
+                    : 'border-gray-300 bg-white text-transparent',
+                ]"
+              >
+                <Check v-if="isDraftSkillSelected(skill.id)" :size="11" :stroke-width="3" />
+              </span>
+            </button>
+          </div>
+          <div
+            v-if="skillList.length > 0"
+            class="flex items-center justify-end border-t border-gray-100 px-3 py-2"
+          >
+            <button
+              type="button"
+              data-testid="skills-popover-done"
+              class="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-indigo-700"
+              @click="handleSkillsDone"
+            >
+              确定
+            </button>
+          </div>
+        </div>
+      </Transition>
+
       <!-- 知识库悬浮弹框: 宽度与对话框一致, 悬浮在输入区域上方 (类似豆包工作台的技能悬浮弹窗) -->
       <Transition
         enter-active-class="transition-all duration-150"
@@ -481,7 +656,7 @@ function handleRollback(version: ProjectVersion) {
         >
           <div class="flex items-center border-b border-gray-100 px-3 py-2.5">
             <span class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
-              <BookOpen :size="14" class="text-blue-600" />
+              <BookOpen :size="14" class="text-indigo-600" />
               选择知识库
             </span>
           </div>
@@ -493,7 +668,7 @@ function handleRollback(version: ProjectVersion) {
           </div>
           <div v-else-if="kbError" class="px-3 py-4 text-center text-xs text-red-500">
             {{ kbError }}
-            <button type="button" class="ml-1 text-blue-600 hover:underline" @click="loadKbDocuments">
+            <button type="button" class="ml-1 text-indigo-600 hover:underline" @click="loadKbDocuments">
               重试
             </button>
           </div>
@@ -514,7 +689,7 @@ function handleRollback(version: ProjectVersion) {
               :class="[
                 'flex w-full items-center gap-2 rounded-xl px-2.5 py-2.5 text-left text-xs transition-colors',
                 isDraftKnowledgeSelected(doc.id)
-                  ? 'bg-blue-50 font-medium text-blue-600'
+                  ? 'bg-indigo-50 font-medium text-indigo-600'
                   : 'text-gray-700 hover:bg-gray-50',
               ]"
               @click="toggleKnowledge(doc)"
@@ -522,14 +697,14 @@ function handleRollback(version: ProjectVersion) {
               <FileText
                 :size="14"
                 class="shrink-0"
-                :class="isDraftKnowledgeSelected(doc.id) ? 'text-blue-600' : 'text-gray-400'"
+                :class="isDraftKnowledgeSelected(doc.id) ? 'text-indigo-600' : 'text-gray-400'"
               />
               <span class="min-w-0 flex-1 truncate">{{ doc.name }}</span>
               <span
                 :class="[
                   'flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors',
                   isDraftKnowledgeSelected(doc.id)
-                    ? 'border-blue-600 bg-blue-600 text-white'
+                    ? 'border-indigo-600 bg-indigo-600 text-white'
                     : 'border-gray-300 bg-white text-transparent',
                 ]"
               >
@@ -553,7 +728,7 @@ function handleRollback(version: ProjectVersion) {
                   :class="[
                     'flex h-3.5 w-3.5 items-center justify-center rounded border transition-colors',
                     allKnowledgeSelected
-                      ? 'border-blue-600 bg-blue-600 text-white'
+                      ? 'border-indigo-600 bg-indigo-600 text-white'
                       : 'border-gray-300 bg-white text-transparent',
                   ]"
                 >
@@ -574,10 +749,10 @@ function handleRollback(version: ProjectVersion) {
             <button
               type="button"
               data-testid="knowledge-popover-done"
-              class="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-blue-700"
+              class="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-indigo-700"
               @click="handleKnowledgeDone"
             >
-              完成
+              确定
             </button>
           </div>
         </div>
@@ -708,40 +883,23 @@ function handleRollback(version: ProjectVersion) {
           新建对话
         </button>
 
-        <!-- 技能按钮 + 上方弹框 -->
-        <div class="relative">
-          <button
-            type="button"
-            data-testid="chat-skills-button"
-            class="flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 shadow-sm transition-colors hover:bg-gray-50 hover:text-gray-900"
-            title="技能"
-            :aria-expanded="openPopover === 'skills'"
-            @click="toggleSkillsPopover"
-          >
-            <Sparkles :size="14" />
-            技能
-          </button>
-          <Transition
-            enter-active-class="transition-all duration-150"
-            enter-from-class="translate-y-1 opacity-0"
-            leave-active-class="transition-all duration-100"
-            leave-to-class="translate-y-1 opacity-0"
-          >
-            <div
-              v-if="openPopover === 'skills'"
-              data-testid="skills-popover"
-              class="absolute bottom-full left-0 z-30 mb-2 w-64 rounded-xl border border-gray-200 bg-white p-3 shadow-xl"
-            >
-              <div class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
-                <Sparkles :size="14" class="text-indigo-600" />
-                技能
-              </div>
-              <p class="mt-2 text-xs leading-relaxed text-gray-400">
-                暂无可用技能，接入后的技能会展示在这里，并可直接应用到当前对话中。
-              </p>
-            </div>
-          </Transition>
-        </div>
+        <!-- 技能按钮 (弹框在输入区上方全宽悬浮, 与知识库弹框一致) -->
+        <button
+          type="button"
+          data-testid="chat-skills-button"
+          :class="[
+            'flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium shadow-sm transition-colors',
+            selectedSkills.length > 0
+              ? 'border-indigo-300 bg-indigo-50 text-indigo-600 hover:bg-indigo-100'
+              : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900',
+          ]"
+          title="选择技能（单选）"
+          :aria-expanded="openPopover === 'skills'"
+          @click="toggleSkillsPopover"
+        >
+          <Sparkles :size="14" />
+          技能
+        </button>
 
         <!-- 知识库按钮 (弹框在输入区上方全宽悬浮) -->
         <div class="relative">
@@ -785,7 +943,7 @@ function handleRollback(version: ProjectVersion) {
         data-testid="chat-input-box"
         :class="[
           'rounded-xl border bg-white p-2 transition-colors',
-          selectedKnowledge.length > 0
+          selectedKnowledge.length > 0 || selectedSkills.length > 0
             ? 'border-blue-300 focus-within:border-blue-400'
             : 'border-gray-200 focus-within:border-blue-400',
         ]"
@@ -811,6 +969,32 @@ function handleRollback(version: ProjectVersion) {
               title="取消选择该知识库"
               aria-label="取消选择该知识库"
               @click="removeKnowledge(item.docId)"
+            >
+              <X :size="12" />
+            </button>
+          </span>
+        </div>
+        <!-- 已选中的技能(可多个): 名称靛蓝色高亮展示在消息输入窗口内 -->
+        <div
+          v-if="selectedSkills.length > 0"
+          data-testid="selected-skills-list"
+          class="mb-1.5 flex flex-wrap items-center gap-1.5 border-b border-indigo-100 pb-1.5"
+        >
+          <span
+            v-for="item in selectedSkills"
+            :key="item.skillId"
+            data-testid="selected-skill-chip"
+            class="inline-flex max-w-full items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-600"
+          >
+            <Sparkles :size="13" class="shrink-0" />
+            <span class="truncate">{{ item.skillName }}</span>
+            <button
+              type="button"
+              data-testid="selected-skill-clear"
+              class="shrink-0 rounded p-0.5 text-indigo-400 transition-colors hover:bg-indigo-100 hover:text-indigo-700"
+              title="取消选择该技能"
+              aria-label="取消选择该技能"
+              @click="removeSkill(item.skillId)"
             >
               <X :size="12" />
             </button>
