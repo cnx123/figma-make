@@ -76,5 +76,5 @@ sudo docker compose down                 # 停止（数据卷保留）
 
 - **运行检查需要外网 npm**：`verifyNode` 会在临时目录执行 `pnpm install` / `pnpm add`，ECS 需能访问 npm 源（npmmirror 即可）。
 - **SSE 长连接**：一次生成含多节点 + 自动修复可能数分钟，nginx 已设置 `proxy_buffering off` 与 1800s 超时。
-- **HTTPS / 域名**：绑定域名后可在 nginx 容器前加一层阿里云 SLB/ALB 卸载 TLS，或把证书挂载进 nginx 容器自行配置 443 server 块。
-- **密钥安全**：`.env` 不入库；部署机文件权限建议 `chmod 600 server-py/.env`。
+- **HTTPS（麦克风必需）**：nginx 同时监听 80（跳转 HTTPS + ACME 校验）与 443，证书挂载自 `../certs/fullchain.pem`、`../certs/privkey.pem`（`certs/` 已加入 `.gitignore`，不入库）。ECS 可直接用 Let's Encrypt 的 IP 证书（`certbot 5.4+ --preferred-profile shortlived --ip-address <公网IP>`，有效期约 6 天，由 `certbot.timer` 自动续期并在 deploy hook 中复制证书、reload nginx）；如需绑定已备案域名，将证书替换为域名证书即可。安全组需放行 TCP 443。
+- **密钥安全**：`.env` 与 `certs/` 不入库；部署机文件权限建议 `chmod 600 server-py/.env certs/privkey.pem`。
