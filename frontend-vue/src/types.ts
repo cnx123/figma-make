@@ -103,6 +103,8 @@ export interface ConversationRecord {
   messageThoughts: Record<string, ThoughtItem[]>;
   versions: ProjectVersion[];
   files: Record<string, string> | null;
+  /** 该对话选中的技能 (打开历史对话时恢复到输入框并继续随消息发送) */
+  selectedSkills?: SkillSelection[];
 }
 
 export const FIGMA_URL_REGEX =

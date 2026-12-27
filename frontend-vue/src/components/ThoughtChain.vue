@@ -1,6 +1,5 @@
 <script setup lang="ts">
 // 思维链 (移植自原 ThoughtChain.tsx)
-import { storeToRefs } from 'pinia';
 import {
   CheckCircle2, Circle, Loader2, AlertCircle, Layers,
   ChevronDown, ChevronRight, Archive,
@@ -11,19 +10,10 @@ import type { ThoughtItem } from '@/types';
 defineProps<{ thoughts: ThoughtItem[] }>();
 
 const chatStore = useChatStore();
-const { currentFlow } = storeToRefs(chatStore);
 </script>
 
 <template>
   <div v-if="thoughts.length" class="flex max-w-full flex-col gap-3 rounded-lg border border-gray-100 bg-gray-50/50 p-3">
-    <!-- 流程类型标识 (对话式修改流程 / MCP 流程 / 知识库问答流程不显示) -->
-    <div
-      v-if="currentFlow && currentFlow !== 'edit' && currentFlow !== 'mcp' && currentFlow !== 'knowledge'"
-      class="flex items-center gap-2 text-xs text-gray-500"
-    >
-      <span class="rounded bg-gray-100 px-2 py-0.5 text-gray-600">📝 标准流程 (Vue 3)</span>
-    </div>
-
     <div v-for="(thought, index) in thoughts" :key="thought.key">
       <div class="flex items-start gap-3">
         <div class="relative mt-0.5">

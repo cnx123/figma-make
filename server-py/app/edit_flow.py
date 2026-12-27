@@ -35,7 +35,7 @@ from .llm import get_main_model, get_structured_model
 from .memory_store import load_memory, merge_memory
 from .nodes.assembly import post_process_node
 from .nodes.verify import verify_node
-from .normalizer import strip_markdown_fences
+from .normalizer import normalize_file_map, strip_markdown_fences
 from .prompts.edit import (
     EDIT_FILE_SYSTEM_PROMPT,
     EDIT_INTENT_SYSTEM_PROMPT,
@@ -701,8 +701,8 @@ def _stats(files: dict[str, str]) -> dict:
 
 
 async def edit_assemble_node(state: EditState) -> dict:
-    base = (state.get("files") or {}).get("files") or {}
-    merged = {**base, **(state.get("edits") or {})}
+    base = normalize_file_map((state.get("files") or {}).get("files") or {})
+    merged = normalize_file_map({**base, **normalize_file_map(state.get("edits") or {})})
 
     scanned = scan_dependencies([
         {"path": path, "content": content}

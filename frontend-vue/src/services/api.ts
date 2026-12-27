@@ -101,6 +101,7 @@ export interface SaveConversationPayload {
   messageThoughts: Record<string, unknown>;
   versions: ProjectVersion[];
   files: Record<string, string> | null;
+  selectedSkills?: SkillSelection[];
 }
 
 /** 历史对话列表 (按最近更新时间倒序) */

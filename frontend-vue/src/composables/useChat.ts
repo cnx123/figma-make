@@ -4,10 +4,16 @@ import { useChatStore } from '@/stores/chat';
 import { useSandpackStore } from '@/stores/sandpack';
 import { streamChat } from '@/services/api';
 import { uuid } from '@/utils/uuid';
-import { useProject } from '@/composables/useProject';
-import { saveCurrentConversation } from '@/composables/useConversations';
-import { MCP_NEXT_STEP_MAP, EDIT_NEXT_STEP_MAP, KNOWLEDGE_NEXT_STEP_MAP, NEXT_STEP_MAP, STEP_DEFINITIONS, getPhaseByNode, looksLikeNewBuild } from '@/constants/chat';
+import { saveCurrentConversation, useConversations } from '@/composables/useConversations';
+import { MCP_NEXT_STEP_MAP, EDIT_NEXT_STEP_MAP, KNOWLEDGE_NEXT_STEP_MAP, NEXT_STEP_MAP, STEP_DEFINITIONS, classifyGenerationIntent, getPhaseByNode, looksLikeNewBuild } from '@/constants/chat';
 import type { ChatMessage, KnowledgeSelection, MessageAttachment, SkillSelection } from '@/types';
+
+function normalizeFilePath(rawPath: string): string {
+  const path = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\.\//, '/').replace(/\/{2,}/g, '/');
+  if (!path) return '';
+  const withSlash = path.startsWith('/') ? path : `/${path}`;
+  return withSlash.length > 1 ? withSlash.replace(/\/+$/, '') : withSlash;
+}
 
 function getThoughtDetails(
   type: string,
@@ -29,7 +35,7 @@ function getThoughtDetails(
 export function useChat() {
   const chatStore = useChatStore();
   const sandpackStore = useSandpackStore();
-  const { deleteCurrentProject } = useProject();
+  const { startNewConversation } = useConversations();
   const { messages, isLoading } = storeToRefs(chatStore);
 
   async function sendMessage(
@@ -37,6 +43,7 @@ export function useChat() {
     attachments?: MessageAttachment[],
     knowledge?: KnowledgeSelection[],
     skills?: SkillSelection[],
+    options?: { mode?: 'new' | 'modify' },
   ) {
     if (chatStore.isLoading) return;
 
@@ -45,15 +52,41 @@ export function useChat() {
     const isKnowledgeFlow = (knowledge?.length ?? 0) > 0;
 
     // 版本管理: 判断创建还是编辑
-    // 「重新创建一个… / 重新走流程」或上传新的设计稿 = 全新项目:
-    // 之前项目的全部内容 (代码文件 / 版本记录 / 对话 / 项目记忆 / 上传图片) 全部删除, 从新项目开始
+    // 默认规则: 只要不是「修改当前已有项目」的请求 (新建应用 / 选技能后描述需求新建 / 上传新设计稿 / 重新创建),
+    // 一律新开一轮对话 = 新项目: 旧对话先保存进历史保留, 再清空界面并使用全新的项目 ID, 不继承旧项目代码;
+    // 只有明确要改当前项目 (改样式/改文案/增删功能) 或询问当前项目问题时, 才留在当前对话走修改流程;
+    // 意图识别不清时由聊天面板先询问用户, 再通过 options.mode 把用户的选择传进来
+    const forcedMode = options?.mode;
     const wantsNewBuild = looksLikeNewBuild(content);
     const isMcpFlow = !isKnowledgeFlow && (attachments?.length ?? 0) > 0;
     const isEditing = chatStore.messages.some((m) => m.role === 'assistant');
-    const startsNewProject = !isKnowledgeFlow && isEditing && (wantsNewBuild || isMcpFlow);
-    const operation: 'create' | 'edit' = isEditing && !startsNewProject ? 'edit' : 'create';
-    if (startsNewProject) {
-      await deleteCurrentProject({ silent: true });
+    const hasExistingProject = isEditing
+      || chatStore.versions.length > 0
+      || Object.keys(sandpackStore.generatedFiles ?? {}).length > 0;
+    const generationIntent = forcedMode ?? classifyGenerationIntent(content);
+    const startsNewConversation = !isKnowledgeFlow
+      && hasExistingProject
+      && (isMcpFlow || generationIntent === 'new');
+    const operation: 'create' | 'edit' = hasExistingProject && !startsNewConversation ? 'edit' : 'create';
+    // 本轮请求携带的技能快照: 写入当前(或新建)对话的持久化字段, 打开历史对话时可恢复
+    const skillSnapshot = Array.isArray(skills)
+      ? skills.filter((item) => item?.skillId).map((item) => ({ skillId: item.skillId, skillName: item.skillName }))
+      : [];
+    if (startsNewConversation) {
+      // 先把当前对话保存到历史 (旧项目仍可在历史对话里打开), 再切到全新的对话 / 项目 ID
+      // 注意: 旧对话保存的是它自己之前使用的技能, 本轮输入框里新选的技能只归属新建的技能项目
+      try {
+        await saveCurrentConversation();
+      } catch (saveError) {
+        console.warn('保存对话历史失败:', saveError);
+      }
+      // 选中技能去创建新项目时, 新对话保留当前已选技能 (新建的是「技能相关的项目」), 不清空输入框里的技能标签
+      chatStore.keepSelectionOnProjectSwitch = true;
+      const started = startNewConversation();
+      if (!started) chatStore.keepSelectionOnProjectSwitch = false;
+      if (!isKnowledgeFlow) chatStore.conversationSkills = skillSnapshot;
+    } else if (!isKnowledgeFlow) {
+      chatStore.conversationSkills = skillSnapshot;
     }
     const newVersion = isKnowledgeFlow ? chatStore.currentVersion : chatStore.incrementVersion();
     const threadId = chatStore.getCurrentThreadId();
@@ -86,7 +119,8 @@ export function useChat() {
     const baseFiles = sandpackStore.generatedFiles;
     const isEditFlow = !isKnowledgeFlow
       && !isMcpFlow
-      && !wantsNewBuild
+      && !startsNewConversation
+      && (forcedMode === 'modify' || !wantsNewBuild)
       && !!baseFiles
       && Object.keys(baseFiles).length > 0;
     const nextStepMap = isKnowledgeFlow
@@ -176,7 +210,14 @@ export function useChat() {
         if (type === 'files') {
           const filesPayload = data as { files?: Record<string, string> };
           if (filesPayload?.files) {
-            sandpackStore.setGeneratedFiles(filesPayload.files);
+            // 兜底规范化路径: 模型偶发输出不带前导 / 的路径 (如 src/lib/utils.ts), 会导致沙箱/构建找不到文件
+            const normalizedFiles: Record<string, string> = {};
+            for (const [rawPath, fileContent] of Object.entries(filesPayload.files)) {
+              const path = normalizeFilePath(rawPath);
+              if (path) normalizedFiles[path] = fileContent;
+            }
+            filesPayload.files = normalizedFiles;
+            sandpackStore.setGeneratedFiles(normalizedFiles);
             const saved = chatStore.versions.find((v) => v.versionNumber === newVersion);
             if (saved) {
               // 同一版本多次推 files (组装/后处理/运行检查修复), 覆盖而不是重复插入
@@ -240,8 +281,10 @@ export function useChat() {
         // 启动下一个步骤
         const nextType = nextStepMap[type];
         if (nextType && nextType !== 'done') {
-          // 该步骤已经跑过 (files 会多次推送), 不重置已完成的状态
-          if (findThought(nextType)?.status === 'success') return;
+          // 该步骤已经有结果 (成功/失败): files 事件会多次推送 (组装/后处理/需求验收/运行检查),
+          // 不能因为上一次是失败就把它重置回 pending, 否则后续步骤结束时会被误标成「未收到该步骤结果」
+          const existingNext = findThought(nextType);
+          if (existingNext && existingNext.status !== 'pending') return;
           if (nextType === 'app' || ((isMcpFlow || isEditFlow) && nextType === 'files')) {
             sandpackStore.setIsAssembling(true);
           }

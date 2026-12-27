@@ -2,7 +2,7 @@
 import { defineStore } from 'pinia';
 import { PHASE_INFO, getPhaseNodes } from '@/constants/chat';
 import type {
-  ChatMessage, ConversationRecord, FlowType, Phase, ProjectVersion, ThoughtItem, VersionChanges,
+  ChatMessage, ConversationRecord, FlowType, Phase, ProjectVersion, SkillSelection, ThoughtItem, VersionChanges,
 } from '@/types';
 
 const TITLE_MAX_LENGTH = 30;
@@ -27,6 +27,16 @@ export const useChatStore = defineStore('chat', {
     typingMessageIds: [] as string[],
     isLoading: false,
     phaseCompletion: {} as Record<string, { completed: number; total: number }>,
+    /**
+     * 发送消息时自动新开对话(如选中技能后描述需求创建新项目)标记:
+     * 为 true 时 ChatPanel 切换对话后保留已选技能, 让新建的技能项目继续沿用该技能;
+     * 手动「新建对话」/ 切换历史对话 / 删除对话时为 false, 正常清空已选。
+     */
+    keepSelectionOnProjectSwitch: false,
+    /** 当前对话持久化的技能选择 (保存历史对话时写入 selectedSkills, 打开历史对话时恢复) */
+    conversationSkills: [] as SkillSelection[],
+    /** loadConversation 从历史记录恢复出的技能, 由 ChatPanel 在项目切换监听里消费并写回输入框 */
+    restoredSkills: null as SkillSelection[] | null,
   }),
 
   actions: {
@@ -46,10 +56,17 @@ export const useChatStore = defineStore('chat', {
       this.typingMessageIds = [];
       this.phaseCompletion = {};
       this.currentFlow = null;
+      this.conversationSkills = [];
+      this.restoredSkills = null;
     },
 
     /** 载入一条历史对话: 恢复消息、思维链、版本记录, 并沿用原对话 ID (继续修改时能命中项目记忆/线程) */
     loadConversation(record: ConversationRecord) {
+      const historySkills = Array.isArray(record.selectedSkills)
+        ? record.selectedSkills.filter((item) => item && item.skillId)
+        : [];
+      this.restoredSkills = historySkills.map((item) => ({ ...item }));
+      this.conversationSkills = historySkills.map((item) => ({ ...item }));
       this.currentProjectId = record.projectId || record.id;
       this.conversationTitle = record.title || '新对话';
       this.projectName = record.projectName || '未命名项目';

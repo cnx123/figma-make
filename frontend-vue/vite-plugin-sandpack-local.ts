@@ -17,9 +17,13 @@ import type { Plugin, ResolvedConfig } from 'vite';
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const SANDPACK_DIR = path.resolve(ROOT, 'node_modules/@codesandbox/sandpack-client/sandpack');
 const LOCAL_TYPESCRIPT = path.resolve(ROOT, 'node_modules/typescript/lib/typescript.js');
+// 本地托管的 Tailwind Play CDN 脚本 (已去掉生产环境提示的 console.warn), 预览沙箱不再请求外网
+const LOCAL_TAILWIND = path.resolve(ROOT, 'sandpack-assets/tailwind.js');
 const SANDPACK_PREFIX = '/sandpack';
 const TYPESCRIPT_PATH = `${SANDPACK_PREFIX}/typescript.js`;
+const TAILWIND_PATH = `${SANDPACK_PREFIX}/tailwind.js`;
 const TS_WORKER = 'typescript-transpiler.1585b49f.worker.js';
+const SANDBOX_RUNTIME_RE = /^static\/js\/sandbox\.[0-9a-f]+\.js$/;
 const TYPESCRIPT_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/typescript/3.4.1/typescript.min.js';
 
 const MIME_TYPES: Record<string, string> = {
@@ -46,6 +50,19 @@ const MIME_TYPES: Record<string, string> = {
  * @param content 文件内容
  */
 function patchSandpackFile(relPath: string, content: string): string {
+  // 沙箱运行时主脚本里用 window.addEventListener("unload", ...) 做清理,
+  // Chrome 已禁止 unload 监听并打印 [Violation] Permissions policy violation: unload is not allowed,
+  // 改成等价的 pagehide 事件 (同样在页面卸载/跳转时触发, 且不影响 bfcache)
+  if (SANDBOX_RUNTIME_RE.test(relPath)) {
+    const patched = content
+      .split('window.addEventListener("unload",')
+      .join('window.addEventListener("pagehide",');
+    // 关闭 CodeSandbox 性能遥测上报: 沙箱加载完会 POST https://col.csbops.io/data/sandpack,
+    // 国内网络不可达会报 net::ERR_CONNECTION_TIMED_OUT 刷控制台; 用短路表达式直接返回已 resolved 的 Promise
+    return patched
+      .split('fetch("https://col.csbops.io/data/sandpack"')
+      .join('Promise.resolve({ok:true})||fetch("https://col.csbops.io/data/sandpack"');
+  }
   if (relPath !== TS_WORKER) return content;
   const cdnReplaced = content.replace(
     `self.importScripts("${TYPESCRIPT_CDN}")`,
@@ -79,6 +96,9 @@ function resolveSandboxRequest(rawUrl: string): { file: string; rel: string } | 
   if (pathname === TYPESCRIPT_PATH) {
     return fs.existsSync(LOCAL_TYPESCRIPT) ? { file: LOCAL_TYPESCRIPT, rel: '__typescript__' } : null;
   }
+  if (pathname === TAILWIND_PATH) {
+    return fs.existsSync(LOCAL_TAILWIND) ? { file: LOCAL_TAILWIND, rel: '__tailwind__' } : null;
+  }
   if (pathname.startsWith(`${SANDPACK_PREFIX}/`)) return null;
   const rel = pathname.replace(/^\/+/, '');
   if (!rel) return null;
@@ -95,7 +115,7 @@ function copyDirWithPatch(src: string, dest: string): void {
       copyDirWithPatch(from, to);
     } else {
       const rel = path.relative(SANDPACK_DIR, from).split(path.sep).join('/');
-      if (rel === TS_WORKER) fs.writeFileSync(to, patchSandpackFile(rel, fs.readFileSync(from, 'utf8')));
+      if (rel.endsWith('.js')) fs.writeFileSync(to, patchSandpackFile(rel, fs.readFileSync(from, 'utf8')));
       else fs.copyFileSync(from, to);
     }
   }
@@ -113,8 +133,8 @@ function publishSandpackRuntime(outDir: string): void {
       const destDir = path.join(outDir, 'sandpack');
       fs.mkdirSync(destDir, { recursive: true });
       fs.copyFileSync(from, path.join(destDir, 'index.html'));
-    } else if (entry.name === TS_WORKER) {
-      fs.writeFileSync(path.join(outDir, entry.name), patchSandpackFile(TS_WORKER, fs.readFileSync(from, 'utf8')));
+    } else if (entry.name.endsWith('.js')) {
+      fs.writeFileSync(path.join(outDir, entry.name), patchSandpackFile(entry.name, fs.readFileSync(from, 'utf8')));
     } else {
       fs.copyFileSync(from, path.join(outDir, entry.name));
     }
@@ -123,6 +143,11 @@ function publishSandpackRuntime(outDir: string): void {
     const destDir = path.join(outDir, 'sandpack');
     fs.mkdirSync(destDir, { recursive: true });
     fs.copyFileSync(LOCAL_TYPESCRIPT, path.join(destDir, 'typescript.js'));
+  }
+  if (fs.existsSync(LOCAL_TAILWIND)) {
+    const destDir = path.join(outDir, 'sandpack');
+    fs.mkdirSync(destDir, { recursive: true });
+    fs.copyFileSync(LOCAL_TAILWIND, path.join(destDir, 'tailwind.js'));
   }
 }
 
@@ -142,12 +167,12 @@ export default function sandpackLocalPlugin(): Plugin {
         if (!hit) return next();
         try {
           res.statusCode = 200;
-          if (hit.rel === '__typescript__' || hit.rel === TS_WORKER) {
+          if (hit.rel === '__typescript__' || hit.rel.endsWith('.js')) {
             res.setHeader('Content-Type', MIME_TYPES['.js']);
             const body =
-              hit.rel === TS_WORKER
-                ? patchSandpackFile(hit.rel, fs.readFileSync(hit.file, 'utf8'))
-                : fs.readFileSync(hit.file);
+              hit.rel === '__typescript__'
+                ? fs.readFileSync(hit.file)
+                : patchSandpackFile(hit.rel, fs.readFileSync(hit.file, 'utf8'));
             res.end(body);
             return;
           }

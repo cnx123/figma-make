@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ..code_cleaner import ensure_app_error_recovery
+from ..normalizer import normalize_file_map
 from ..conversation_store import (
     delete_conversation,
     get_conversation,
@@ -27,6 +28,8 @@ class SaveConversationRequest(BaseModel):
     messageThoughts: dict = Field(default_factory=dict)
     versions: list[dict] = Field(default_factory=list)
     files: dict[str, str] | None = None
+    # 该对话选中的技能: [{"skillId": "...", "skillName": "..."}], 打开历史对话时恢复到输入框
+    selectedSkills: list[dict] | None = None
 
 
 def _check_id(conv_id: str) -> None:
@@ -39,6 +42,9 @@ def _sanitize_record(record: dict) -> dict:
     try:
         files = record.get("files")
         if isinstance(files, dict):
+            # 旧记录里可能有 src/lib/utils.ts 这类缺前导 / 的路径, 加载时统一规范化
+            files = normalize_file_map(files)
+            record["files"] = files
             updated, notes = ensure_app_error_recovery(files)
             if notes:
                 record["files"] = updated
@@ -49,6 +55,8 @@ def _sanitize_record(record: dict) -> dict:
                     continue
                 vfiles = version.get("files")
                 if isinstance(vfiles, dict):
+                    vfiles = normalize_file_map(vfiles)
+                    version["files"] = vfiles
                     updated, notes = ensure_app_error_recovery(vfiles)
                     if notes:
                         version["files"] = updated

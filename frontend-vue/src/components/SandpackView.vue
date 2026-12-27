@@ -27,22 +27,40 @@ onMounted(async () => {
 });
 
 const files = computed(() => {
-  if (!generatedFiles.value) return sandpackStore.templateFiles;
-  const merged = { ...sandpackStore.templateFiles, ...generatedFiles.value };
-  const generatedPaths = Object.keys(generatedFiles.value);
-  // 已生成项目自带的 Welcome.vue (例如生成中断时保留的模板页) 不能被误删:
-  // 只有「生成了其它页面且没有自带 Welcome.vue」时, 才剔除模板欢迎页,
-  // 否则 router.ts 仍 import './pages/Welcome.vue' 会报 Could not find module
-  const hasOwnWelcome = generatedPaths.includes('/src/pages/Welcome.vue');
-  const hasOtherPages = generatedPaths.some(
-    (p) => p.startsWith('/src/pages/') && p !== '/src/pages/Welcome.vue',
-  );
-  if (!hasOwnWelcome && hasOtherPages) delete merged['/src/pages/Welcome.vue'];
-  return merged;
+  let result: Record<string, { code: string }>;
+  if (!generatedFiles.value) {
+    result = { ...sandpackStore.templateFiles };
+  } else {
+    const merged = { ...sandpackStore.templateFiles, ...generatedFiles.value };
+    const generatedPaths = Object.keys(generatedFiles.value);
+    // 已生成项目自带的 Welcome.vue (例如生成中断时保留的模板页) 不能被误删:
+    // 只有「生成了其它页面且没有自带 Welcome.vue」时, 才剔除模板欢迎页,
+    // 否则 router.ts 仍 import './pages/Welcome.vue' 会报 Could not find module
+    const hasOwnWelcome = generatedPaths.includes('/src/pages/Welcome.vue');
+    const hasOtherPages = generatedPaths.some(
+      (p) => p.startsWith('/src/pages/') && p !== '/src/pages/Welcome.vue',
+    );
+    if (!hasOwnWelcome && hasOtherPages) delete merged['/src/pages/Welcome.vue'];
+    result = merged;
+  }
+  // 预览的 index.html 去掉外网 Tailwind CDN 脚本: 改由 options.externalResources 注入本地同源脚本
+  // (本地脚本已去掉 console.warn 的生产环境提示, 避免控制台刷警告且不依赖外网)
+  const html = result['/index.html'];
+  if (html && html.code.includes('cdn.tailwindcss.com')) {
+    result = {
+      ...result,
+      '/index.html': {
+        ...html,
+        code: html.code.replace(/\s*<script\s+src=["']https:\/\/cdn\.tailwindcss\.com["']\s*><\/script>/g, ''),
+      },
+    };
+  }
+  return result;
 });
 
 const options = {
-  externalResources: ['https://cdn.tailwindcss.com'],
+  // 本地同源托管 Tailwind Play CDN 脚本 (见 vite-plugin-sandpack-local.ts)
+  externalResources: [`${window.location.origin}/sandpack/tailwind.js`],
   // 沙箱运行时改为同源本地托管 (见 vite-plugin-sandpack-local.ts),
   // 避免每次编译都从 unpkg/cdnjs 拉取 typescript.js 失败导致预览报错
   bundlerURL: `${window.location.origin}/sandpack/`,

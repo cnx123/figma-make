@@ -7,6 +7,7 @@ import asyncio
 import logging
 import time
 
+from ..normalizer import normalize_file_map
 from ..requirement_audit import state_user_request
 from ..requirement_check import _enabled, check_requirements
 
@@ -18,7 +19,7 @@ _MAX_ATTEMPTS = 2
 
 async def requirement_check_node(state: dict) -> dict:
     files_data = state.get("files") or {}
-    files: dict[str, str] = dict(files_data.get("files") or {})
+    files: dict[str, str] = normalize_file_map(files_data.get("files") or {})
     if not files or state.get("skipGeneration"):
         return {}
 

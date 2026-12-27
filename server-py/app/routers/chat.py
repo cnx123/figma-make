@@ -20,6 +20,7 @@ from ..edit_flow import edit_agent
 from ..graph import traditional_agent
 from ..knowledge_flow import knowledge_agent
 from ..mcp_flow import mcp_agent
+from ..normalizer import normalize_file_map
 from ..skills import build_skill_prompt
 
 logger = logging.getLogger("server.chat")
@@ -208,8 +209,8 @@ async def chat(body: ChatRequest):
 
             # ===== 对话式修改: 带上已有项目文件 + 历史对话 -> 增量改代码 =====
             # 但用户明确说「重新创建/换一个」时, 忽略旧文件, 从零重跑标准流程
-            existing_files = {k: v for k, v in (body.files or {}).items()
-                              if isinstance(v, str) and k.startswith("/")}
+            existing_files = normalize_file_map({k: v for k, v in (body.files or {}).items()
+                                               if isinstance(v, str)})
             if _wants_new_build(last_content):
                 existing_files = {}
                 logger.info("🆕 检测到重新创建意图, 忽略旧文件, 走标准流程")

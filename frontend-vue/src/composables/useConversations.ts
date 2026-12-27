@@ -48,6 +48,8 @@ export async function saveCurrentConversation(): Promise<void> {
     messageThoughts: clone(chatStore.messageThoughts),
     versions: clone(chatStore.versions),
     files: collectGeneratedFiles(),
+    // 当前对话选中的技能一并存入历史, 重新打开该对话时恢复到输入框
+    selectedSkills: clone(chatStore.conversationSkills),
   });
   if (summary) historyStore.upsert(summary);
 }

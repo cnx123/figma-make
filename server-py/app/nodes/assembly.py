@@ -17,7 +17,13 @@ from ..config import TEMPLATE_DIR
 from ..dependency_builder import build_package_json, read_template_package_json, scan_dependencies
 from ..llm import get_structured_model
 from ..mock_utils import try_execute_mock
-from ..normalizer import normalize_code_file, normalize_llm_result, strip_markdown_fences
+from ..normalizer import (
+    normalize_code_file,
+    normalize_file_map,
+    normalize_file_path,
+    normalize_llm_result,
+    strip_markdown_fences,
+)
 from ..prompts.assembly import APP_GEN_SYSTEM_PROMPT
 from ..requirement_audit import format_acceptance_criteria, state_user_request
 from ..retry import with_retry
@@ -131,13 +137,14 @@ async def assemble_node(state: dict) -> dict:
     logger.info("[Assembly] Scanned %d imports, added %d new deps: %s",
                 len(scanned), len(added), ", ".join(added) or "(none)")
 
-    # 2. 转换为 { path: content }
-    files: dict[str, str] = {}
+    # 2. 转换为 { path: content }; 路径统一规范为以 / 开头 (防止 src/lib/utils.ts 与 import 解析不一致)
+    raw_files: dict[str, str] = {}
     for f in all_files:
-        path = f.get("path")
+        path = normalize_file_path(f.get("path"))
         content = f.get("content") or f.get("code")
         if path and content is not None:
-            files[path] = content
+            raw_files[path] = content
+    files: dict[str, str] = normalize_file_map(raw_files)
 
     # 3. package.json
     files["/package.json"] = json.dumps(final_pkg, ensure_ascii=False, indent=2)
@@ -309,7 +316,7 @@ async def post_process_node(state: dict) -> dict:
     (原版基于 Babel AST 的规则修复依赖 JS/TSX 解析器, Vue SFC 的 AST 级自动修复在二期实现)
     """
     files_data = state.get("files") or {}
-    files: dict[str, str] = dict(files_data.get("files") or {})
+    files: dict[str, str] = normalize_file_map(files_data.get("files") or {})
     if not files:
         return {"files": files_data}
 

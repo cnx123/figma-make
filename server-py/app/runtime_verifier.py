@@ -35,7 +35,7 @@ from typing import Literal
 from .code_cleaner import sanitize_vue_template
 from .config import TEMPLATE_DIR
 from .llm import get_main_model, get_structured_model
-from .normalizer import strip_markdown_fences
+from .normalizer import normalize_file_map, normalize_file_path, strip_markdown_fences
 from .prompts.verify import DIAGNOSE_SYSTEM_PROMPT, DIAGNOSE_USER_TEMPLATE
 from .requirement_audit import (
     FEATURE_REPAIR_SYSTEM_PROMPT,
@@ -284,9 +284,10 @@ def _materialize(files: dict[str, str]) -> None:
             shutil.copy2(path, dest)
 
     for file_path, content in files.items():
-        if not file_path.startswith("/") or content is None:
+        norm_path = normalize_file_path(file_path)
+        if not norm_path or content is None:
             continue
-        dest = WORK_DIR / file_path.lstrip("/")
+        dest = WORK_DIR / norm_path.lstrip("/")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")
 
@@ -681,6 +682,8 @@ async def verify_and_fix(
       2. 用户显式功能需求审计 (轮播/标签页/图表等是否真的渲染并接入数据)
     发现问题让模型按组件接口表修复页面/组件, 再进入 vite build 校验。
     """
+    # 进入构建前先规范化路径 (src/lib/utils.ts -> /src/lib/utils.ts), 避免文件写不进去导致缺模块
+    files = normalize_file_map(files)
     editable = {p for p in files if _EDITABLE_RE.match(p)}
     package_json = files.get("/package.json")
     # 兜底: 模板表达式里的 TS 语法 (as / 非空断言) vite build 能过但沙箱预览会报

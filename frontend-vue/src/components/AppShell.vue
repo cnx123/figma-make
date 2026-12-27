@@ -8,6 +8,7 @@ import {
 import { useSandpackStore } from '@/stores/sandpack';
 import { useChatStore } from '@/stores/chat';
 import { useHistoryStore } from '@/stores/history';
+import { useAuthStore } from '@/stores/auth';
 import { useProject } from '@/composables/useProject';
 import ChatPanel from '@/components/ChatPanel.vue';
 import ChatAvatar from '@/components/ChatAvatar.vue';
@@ -18,6 +19,7 @@ import AppSidebar from '@/components/AppSidebar.vue';
 const sandpackStore = useSandpackStore();
 const chatStore = useChatStore();
 const historyStore = useHistoryStore();
+const authStore = useAuthStore();
 const { deleteCurrentProject } = useProject();
 const { viewMode, generatedFiles } = storeToRefs(sandpackStore);
 const { versions, messages, isLoading } = storeToRefs(chatStore);
@@ -52,6 +54,19 @@ async function handleDeleteProject() {
   } finally {
     isDeleting.value = false;
   }
+}
+
+// 退出登录: 清理当前页面会话状态并回到登录页 (不删除已保存的历史对话)
+function handleLogout() {
+  isDropdownOpen.value = false;
+  sidebarOpen.value = false;
+  historyStore.closeDrawer();
+  sandpackStore.clearGeneratedFiles();
+  sandpackStore.setIsAssembling(false);
+  chatStore.createNewProject();
+  authStore.logout();
+  // 整页重载回干净的登录页, 同时彻底释放预览沙箱状态
+  window.location.reload();
 }
 
 const isDropdownOpen = ref(false);
@@ -168,8 +183,10 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleClickOutsi
               <Settings :size="16" class="text-gray-500" /> 设置
             </button>
             <button
+              type="button"
+              data-testid="logout-button"
               class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-red-600 transition-colors hover:bg-red-50"
-              @click="isDropdownOpen = false"
+              @click="handleLogout"
             >
               <LogOut :size="16" /> 退出登录
             </button>

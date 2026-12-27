@@ -142,6 +142,27 @@ def get_conversation(conv_id: str) -> dict | None:
     return _read(_path(conv_id))
 
 
+def _normalize_skills(value: object) -> list[dict] | None:
+    """规范化对话选中的技能: 只保留 skillId 非空的 {skillId, skillName}; 非列表返回 None"""
+    if not isinstance(value, list):
+        return None
+    skills: list[dict] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        skill_id = item.get("skillId")
+        if not isinstance(skill_id, str) or not skill_id.strip() or skill_id in seen:
+            continue
+        seen.add(skill_id)
+        name = item.get("skillName")
+        skills.append({
+            "skillId": skill_id.strip(),
+            "skillName": name if isinstance(name, str) else "",
+        })
+    return skills
+
+
 def save_conversation(conv_id: str, payload: dict) -> dict:
     existing = get_conversation(conv_id) or {}
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
@@ -149,6 +170,10 @@ def save_conversation(conv_id: str, payload: dict) -> dict:
     if title == "新对话":
         title = _derive_title(messages)
     now = _now_ms()
+    selected_skills = _normalize_skills(payload.get("selectedSkills"))
+    if selected_skills is None:
+        # 旧客户端未带该字段时保留已有值, 避免误清空
+        selected_skills = _normalize_skills(existing.get("selectedSkills")) or []
     record = {
         "id": conv_id,
         "title": title[:60],
@@ -163,6 +188,7 @@ def save_conversation(conv_id: str, payload: dict) -> dict:
         if isinstance(payload.get("messageThoughts"), dict) else {},
         "versions": payload.get("versions") if isinstance(payload.get("versions"), list) else [],
         "files": payload.get("files") if isinstance(payload.get("files"), dict) else None,
+        "selectedSkills": selected_skills,
     }
     _write(record)
     _prune()

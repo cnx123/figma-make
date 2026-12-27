@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 
+from ..normalizer import normalize_file_map
 from ..requirement_audit import state_user_request
 from ..runtime_verifier import verify_and_fix
 
@@ -22,7 +23,7 @@ def _disabled() -> bool:
 
 async def verify_node(state: dict) -> dict:
     files_data = state.get("files") or {}
-    files: dict[str, str] = dict(files_data.get("files") or {})
+    files: dict[str, str] = normalize_file_map(files_data.get("files") or {})
     if not files:
         return {}
 

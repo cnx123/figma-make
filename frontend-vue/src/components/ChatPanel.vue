@@ -17,6 +17,7 @@ import { useConversations, saveCurrentConversation } from '@/composables/useConv
 import { useSpeechRecorder } from '@/composables/useSpeechRecorder';
 import { uuid } from '@/utils/uuid';
 import { resolveSkillIcon } from '@/constants/skills';
+import { classifyGenerationIntent } from '@/constants/chat';
 import ThoughtChain from '@/components/ThoughtChain.vue';
 import VersionCard from '@/components/VersionCard.vue';
 import ChatAvatar from '@/components/ChatAvatar.vue';
@@ -39,6 +40,9 @@ const isUploading = ref(false);
 const previewImage = ref<string | null>(null);
 const attachedFiles = ref<Array<{ id: string; url: string; name: string }>>([]);
 const isDragOver = ref(false);
+// 意图确认弹框: 已有项目时, 识别不清是「修改当前项目」还是「新建项目」→ 先主动询问用户
+const pendingIntentConfirm = ref(false);
+const intentDialogRef = ref<HTMLDivElement | null>(null);
 
 // 语音输入: 录音后交给后端 DeepSeek ASR 识别（自动识别语种），识别结果写入输入框
 const {
@@ -75,6 +79,22 @@ const skillsError = ref('');
 // draftSkills = 弹框里正在勾选、尚未点「完成」的临时选择
 const selectedSkills = ref<SkillSelection[]>([]);
 const draftSkills = ref<SkillSelection[]>([]);
+
+function normalizeSkills(next: SkillSelection[]): SkillSelection[] {
+  return Array.isArray(next) ? next.filter((item) => item && item.skillId).map((item) => ({ ...item })) : [];
+}
+
+/** 只更新输入框里的已选技能标签 (对话级持久化由发送消息/切换对话时统一写入 conversationSkills) */
+function setSelectedSkills(next: SkillSelection[]) {
+  selectedSkills.value = normalizeSkills(next);
+}
+
+/** 同时更新输入框已选技能与当前对话持久化的 selectedSkills (切换/恢复历史对话时使用) */
+function applySelectedSkills(next: SkillSelection[]) {
+  const list = normalizeSkills(next);
+  selectedSkills.value = list.map((item) => ({ ...item }));
+  chatStore.conversationSkills = list.map((item) => ({ ...item }));
+}
 
 const assistantMessages = computed(() => messages.value.filter((m) => m.role === 'assistant'));
 
@@ -155,12 +175,17 @@ function removeAttachment(id: string) {
   attachedFiles.value = attachedFiles.value.filter((f) => f.id !== id);
 }
 
-function handleSend() {
+function hasExistingProject(): boolean {
+  return chatStore.messages.some((m) => m.role === 'assistant')
+    || chatStore.versions.length > 0
+    || Object.keys(sandpackStore.generatedFiles ?? {}).length > 0;
+}
+
+function submitMessage(mode?: 'new' | 'modify') {
   const value = inputValue.value;
   if (!value.trim() && attachedFiles.value.length === 0) return;
-  if (isLoading.value || isRecording.value || isTranscribing.value) return;
-
   const msgAttachments = attachedFiles.value.map((f) => ({ type: 'image' as const, url: f.url }));
+  pendingIntentConfirm.value = false;
   sendMessage(
     value || ' ',
     msgAttachments.length > 0 ? msgAttachments : undefined,
@@ -170,9 +195,41 @@ function handleSend() {
     selectedSkills.value.length > 0
       ? selectedSkills.value.map((item) => ({ ...item }))
       : undefined,
+    mode ? { mode } : undefined,
   );
   attachedFiles.value = [];
   inputValue.value = '';
+}
+
+function handleSend() {
+  if (pendingIntentConfirm.value) return;
+  const value = inputValue.value;
+  if (!value.trim() && attachedFiles.value.length === 0) return;
+  if (isLoading.value || isRecording.value || isTranscribing.value) return;
+
+  // 已有项目时: 先识别这条消息是修改当前项目还是新建项目;
+  // 识别不清(uncertain)就主动弹框询问用户, 不擅自新建对话
+  const isKnowledge = selectedKnowledge.value.length > 0;
+  if (
+    !isKnowledge
+    && attachedFiles.value.length === 0
+    && hasExistingProject()
+    && classifyGenerationIntent(value) === 'uncertain'
+  ) {
+    closePopover();
+    pendingIntentConfirm.value = true;
+    return;
+  }
+  submitMessage();
+}
+
+function confirmIntentMode(mode: 'new' | 'modify') {
+  if (isLoading.value) return;
+  submitMessage(mode);
+}
+
+function cancelIntentConfirm() {
+  pendingIntentConfirm.value = false;
 }
 
 function formatSpeechDuration(ms: number): string {
@@ -255,48 +312,76 @@ function handleNewConversation() {
   if (isTranscribing.value) return;
   if (startNewConversation()) {
     selectedKnowledge.value = [];
-    selectedSkills.value = [];
+    setSelectedSkills([]);
     closePopover();
   }
 }
 
+// 技能 / 知识库两个弹框互相切换时, 必须彻底清掉上一个弹框的残留内容(列表、加载态、错误、临时勾选);
+// 只清弹框内部状态, 输入框里的「已选标签」不清除
+let kbRequestSeq = 0;
+let skillsRequestSeq = 0;
+
+function resetKnowledgePopoverState() {
+  // 序号递增让仍在途的旧请求结果作废, 避免晚到的响应把旧文档写回弹框
+  kbRequestSeq += 1;
+  kbDocuments.value = [];
+  kbLoading.value = false;
+  kbError.value = '';
+  draftKnowledge.value = [];
+}
+
+function resetSkillsPopoverState() {
+  skillsRequestSeq += 1;
+  skillList.value = [];
+  skillsLoading.value = false;
+  skillsError.value = '';
+  draftSkills.value = [];
+}
+
 async function loadKbDocuments() {
+  const seq = ++kbRequestSeq;
   kbLoading.value = true;
   kbError.value = '';
   try {
     const data = await fetchKnowledgeDocuments();
+    if (seq !== kbRequestSeq) return;
     kbDocuments.value = data.documents;
     // 已选中的文档被删除了 -> 只移除失效的选中项, 保留仍然存在的
     const validIds = new Set(data.documents.map((d) => d.id));
     selectedKnowledge.value = selectedKnowledge.value.filter((item) => validIds.has(item.docId));
     draftKnowledge.value = draftKnowledge.value.filter((item) => validIds.has(item.docId));
   } catch (error) {
+    if (seq !== kbRequestSeq) return;
     kbError.value = error instanceof Error ? error.message : '获取知识库列表失败';
   } finally {
-    kbLoading.value = false;
+    if (seq === kbRequestSeq) kbLoading.value = false;
   }
 }
 
 function closePopover() {
   openPopover.value = null;
-  draftKnowledge.value = [];
-  draftSkills.value = [];
+  resetKnowledgePopoverState();
+  resetSkillsPopoverState();
 }
 
 async function loadSkills() {
+  const seq = ++skillsRequestSeq;
   skillsLoading.value = true;
   skillsError.value = '';
   try {
     const list = await fetchSkills();
+    if (seq !== skillsRequestSeq) return;
     skillList.value = list;
     // 已选中的技能被删除了 -> 只移除失效的选中项, 保留仍然存在的
     const validIds = new Set(list.map((s) => s.id));
-    selectedSkills.value = selectedSkills.value.filter((item) => validIds.has(item.skillId));
+    setSelectedSkills(selectedSkills.value.filter((item) => validIds.has(item.skillId)));
     draftSkills.value = draftSkills.value.filter((item) => validIds.has(item.skillId));
   } catch (error) {
+    if (seq !== skillsRequestSeq) return;
     skillsError.value = error instanceof Error ? error.message : '获取技能列表失败';
   } finally {
-    skillsLoading.value = false;
+    if (seq === skillsRequestSeq) skillsLoading.value = false;
   }
 }
 
@@ -305,8 +390,10 @@ async function toggleSkillsPopover() {
     closePopover();
     return;
   }
+  // 切换弹框: 先清空知识库弹框残留内容, 再打开技能弹框
+  resetKnowledgePopoverState();
+  resetSkillsPopoverState();
   openPopover.value = 'skills';
-  draftKnowledge.value = [];
   // 打开弹框时用「已生效的选择」初始化草稿，未点完成前不改动输入框展示
   draftSkills.value = selectedSkills.value.map((item) => ({ ...item }));
   await loadSkills();
@@ -317,8 +404,10 @@ async function toggleKnowledgePopover() {
     closePopover();
     return;
   }
+  // 切换弹框: 先清空技能弹框残留内容, 再打开知识库弹框
+  resetSkillsPopoverState();
+  resetKnowledgePopoverState();
   openPopover.value = 'knowledge';
-  draftSkills.value = [];
   // 打开弹框时用「已生效的选择」初始化草稿，未点完成前不改动输入框展示
   draftKnowledge.value = selectedKnowledge.value.map((item) => ({ ...item }));
   await loadKbDocuments();
@@ -338,14 +427,18 @@ function toggleSkill(skill: Skill) {
 }
 
 function handleSkillsDone() {
-  // 点击「完成」才把弹框里的选择提交到输入框
-  selectedSkills.value = draftSkills.value.map((item) => ({ ...item }));
+  // 点击「完成」才把弹框里的选择提交到输入框 (随下一条消息发送时写入当前对话的历史记录)
+  setSelectedSkills(draftSkills.value);
+  // 技能 / 知识库二选一: 确认技能后清掉已选知识库, 保证两个按钮不会同时高亮
+  if (selectedSkills.value.length > 0) {
+    selectedKnowledge.value = [];
+  }
   closePopover();
   void nextTick(() => textareaRef.value?.focus());
 }
 
 function removeSkill(skillId: string) {
-  selectedSkills.value = selectedSkills.value.filter((item) => item.skillId !== skillId);
+  setSelectedSkills(selectedSkills.value.filter((item) => item.skillId !== skillId));
   draftSkills.value = draftSkills.value.filter((item) => item.skillId !== skillId);
 }
 
@@ -379,6 +472,10 @@ function toggleKnowledge(doc: KnowledgeDocument) {
 function handleKnowledgeDone() {
   // 点击「完成」才把弹框里的选择提交到输入框
   selectedKnowledge.value = draftKnowledge.value.map((item) => ({ ...item }));
+  // 技能 / 知识库二选一: 确认知识库后清掉已选技能, 保证两个按钮不会同时高亮
+  if (selectedKnowledge.value.length > 0) {
+    setSelectedSkills([]);
+  }
   closePopover();
   void nextTick(() => textareaRef.value?.focus());
 }
@@ -399,10 +496,12 @@ function handleClickOutsideToolbar(event: MouseEvent) {
   if (
     toolbarRef.value?.contains(target) ||
     knowledgePopoverRef.value?.contains(target) ||
-    skillsPopoverRef.value?.contains(target)
+    skillsPopoverRef.value?.contains(target) ||
+    intentDialogRef.value?.contains(target)
   ) {
     return;
   }
+  pendingIntentConfirm.value = false;
   closePopover();
 }
 
@@ -425,12 +524,23 @@ watch(speechDurationMs, (ms) => {
 });
 
 // 新建 / 切换 / 删除历史对话后, 清空当前选中的知识库与技能
+// 例外 1: 发送消息时自动新开的「技能项目」(keepSelectionOnProjectSwitch=true) 保留已选技能, 新项目继续沿用该技能
+// 例外 2: 从历史对话打开时 (restoredSkills 非空) 恢复该对话当时保存的技能
 watch(
   () => chatStore.currentProjectId,
   () => {
-    selectedKnowledge.value = [];
-    selectedSkills.value = [];
+    pendingIntentConfirm.value = false;
     closePopover();
+    selectedKnowledge.value = [];
+    const keepSkills = chatStore.keepSelectionOnProjectSwitch;
+    chatStore.keepSelectionOnProjectSwitch = false;
+    const restoredSkills = chatStore.restoredSkills;
+    chatStore.restoredSkills = null;
+    if (keepSkills) {
+      applySelectedSkills(selectedSkills.value);
+      return;
+    }
+    applySelectedSkills(restoredSkills ?? []);
   },
 );
 
@@ -539,20 +649,14 @@ function handleRollback(version: ProjectVersion) {
 
     <!-- 输入区 (relative: 技能/知识库弹框以此为定位基准, 与输入框同宽悬浮在上方) -->
     <div class="relative shrink-0 p-2">
-      <!-- 技能悬浮弹框: 与知识库弹框效果一致, 宽度与输入框一致, 悬浮在输入区域上方 -->
-      <Transition
-        enter-active-class="transition-all duration-150"
-        enter-from-class="translate-y-2 opacity-0"
-        leave-active-class="transition-all duration-100"
-        leave-to-class="translate-y-2 opacity-0"
+      <!-- 技能悬浮弹框: 与知识库弹框效果一致, 宽度与输入框一致, 悬浮在输入区域上方；不使用离场过渡, 切换时旧弹框立即移除不残留 -->
+      <div
+        v-if="openPopover === 'skills'"
+        ref="skillsPopoverRef"
+        data-testid="skills-popover"
+        class="absolute bottom-full left-2 right-2 z-40 mb-2 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl"
       >
-        <div
-          v-if="openPopover === 'skills'"
-          ref="skillsPopoverRef"
-          data-testid="skills-popover"
-          class="absolute bottom-full left-2 right-2 z-40 mb-2 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl"
-        >
-          <div class="flex items-center border-b border-gray-100 px-3 py-2.5">
+        <div class="flex items-center border-b border-gray-100 px-3 py-2.5">
             <span class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
               <Sparkles :size="14" class="text-indigo-600" />
               选择技能
@@ -639,21 +743,14 @@ function handleRollback(version: ProjectVersion) {
             </button>
           </div>
         </div>
-      </Transition>
 
-      <!-- 知识库悬浮弹框: 宽度与对话框一致, 悬浮在输入区域上方 (类似豆包工作台的技能悬浮弹窗) -->
-      <Transition
-        enter-active-class="transition-all duration-150"
-        enter-from-class="translate-y-2 opacity-0"
-        leave-active-class="transition-all duration-100"
-        leave-to-class="translate-y-2 opacity-0"
+      <!-- 知识库悬浮弹框: 宽度与对话框一致, 悬浮在输入区域上方 (类似豆包工作台的技能悬浮弹窗)；不使用离场过渡, 切换时旧弹框立即移除不残留 -->
+      <div
+        v-if="openPopover === 'knowledge'"
+        ref="knowledgePopoverRef"
+        data-testid="knowledge-popover"
+        class="absolute bottom-full left-2 right-2 z-40 mb-2 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl"
       >
-        <div
-          v-if="openPopover === 'knowledge'"
-          ref="knowledgePopoverRef"
-          data-testid="knowledge-popover"
-          class="absolute bottom-full left-2 right-2 z-40 mb-2 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl"
-        >
           <div class="flex items-center border-b border-gray-100 px-3 py-2.5">
             <span class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
               <BookOpen :size="14" class="text-indigo-600" />
@@ -756,7 +853,52 @@ function handleRollback(version: ProjectVersion) {
             </button>
           </div>
         </div>
-      </Transition>
+
+      <!-- 意图确认弹框: 已有项目时识别不清是「修改当前项目」还是「新建项目」→ 主动询问用户 -->
+      <div
+        v-if="pendingIntentConfirm"
+        ref="intentDialogRef"
+        data-testid="intent-confirm-dialog"
+        class="absolute bottom-full left-2 right-2 z-40 mb-2 overflow-hidden rounded-2xl border border-gray-200 bg-white p-4 shadow-2xl"
+      >
+        <div class="flex items-start gap-2.5">
+          <span class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+            <Sparkles :size="15" />
+          </span>
+          <div class="min-w-0 flex-1">
+            <p class="text-sm font-semibold text-gray-900">要修改当前项目，还是新建一个项目？</p>
+            <p class="mt-1 text-xs leading-relaxed text-gray-500">
+              当前对话里已经有生成好的页面，没太确定这条需求是要在现有页面上修改，还是重新创建一个新项目。
+            </p>
+            <div class="mt-3 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="intent-confirm-cancel"
+                class="rounded-md px-2.5 py-1.5 text-xs font-medium text-gray-500 transition-colors hover:bg-gray-50 hover:text-gray-700"
+                @click="cancelIntentConfirm"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="intent-confirm-new"
+                class="rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50"
+                @click="confirmIntentMode('new')"
+              >
+                新建项目
+              </button>
+              <button
+                type="button"
+                data-testid="intent-confirm-modify"
+                class="rounded-md bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
+                @click="confirmIntentMode('modify')"
+              >
+                修改当前项目
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- 语音输入悬浮窗 (类似豆包桌面端): 点击麦克风自动弹出，带动画；左 × 取消，右 ↑ 说完了转文字 -->
       <Transition
