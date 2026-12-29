@@ -1,9 +1,9 @@
 // SSE 流式聊天服务 (移植自原 services/api.ts)
 import { API_BASE_URL, SSE_CONFIG } from '@/constants/config';
 import type {
-  ChatMessage, ConversationRecord, ConversationSummary, KnowledgeDocument,
-  KnowledgeDocumentsResponse, KnowledgeSelection, ProjectVersion, Skill, SkillPayload,
-  SkillSelection, StreamEvent,
+  ChatMessage, ConversationRecord, ConversationSummary,
+  KnowledgeDocumentsResponse, KnowledgeSelection, KnowledgeUploadJob, ProjectVersion, Skill,
+  SkillPayload, SkillSelection, StreamEvent,
 } from '@/types';
 
 export async function streamChat(
@@ -174,8 +174,8 @@ export async function fetchKnowledgeDocuments(): Promise<KnowledgeDocumentsRespo
   };
 }
 
-/** 上传 Word 文档到知识库 (后端解析 -> 语义切分 -> 向量化 -> 存入向量库) */
-export async function uploadKnowledgeDocument(file: File): Promise<KnowledgeDocument> {
+/** 上传 Word 文档到知识库：后端立即返回后台入库任务，通过 fetchKnowledgeUploadJob 轮询进度 */
+export async function uploadKnowledgeDocument(file: File): Promise<KnowledgeUploadJob> {
   const formData = new FormData();
   formData.append('file', file);
   const response = await fetch(`${API_BASE_URL}/api/knowledge/documents`, {
@@ -187,8 +187,28 @@ export async function uploadKnowledgeDocument(file: File): Promise<KnowledgeDocu
     throw new Error(detail.detail ?? `文档入库失败: ${response.status}`);
   }
   const data = await response.json();
-  if (!data.document) throw new Error('文档入库失败：后端未返回文档信息');
-  return data.document as KnowledgeDocument;
+  if (!data.job?.jobId) throw new Error('文档入库失败：后端未返回任务信息');
+  return data.job as KnowledgeUploadJob;
+}
+
+/** 查询单个后台入库任务的进度 */
+export async function fetchKnowledgeUploadJob(jobId: string): Promise<KnowledgeUploadJob> {
+  const response = await fetch(`${API_BASE_URL}/api/knowledge/jobs/${encodeURIComponent(jobId)}`);
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `查询入库进度失败: ${response.status}`);
+  }
+  const data = await response.json();
+  if (!data.job?.jobId) throw new Error('查询入库进度失败：后端未返回任务信息');
+  return data.job as KnowledgeUploadJob;
+}
+
+/** 进行中的后台入库任务（刷新页面后恢复进度显示） */
+export async function fetchActiveKnowledgeJobs(): Promise<KnowledgeUploadJob[]> {
+  const response = await fetch(`${API_BASE_URL}/api/knowledge/jobs?active=true`);
+  if (!response.ok) throw new Error(`获取入库任务失败: ${response.status}`);
+  const data = await response.json();
+  return Array.isArray(data.jobs) ? (data.jobs as KnowledgeUploadJob[]) : [];
 }
 
 /** 语音识别结果（本机离线 whisper.cpp） */

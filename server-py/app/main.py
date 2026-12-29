@@ -4,9 +4,11 @@
 import logging
 
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from . import knowledge_base as kb
 from .config import PORT, UPLOAD_DIR
 from .routers import chat, conversations, health, knowledge, project, skills, speech, template, upload
 
@@ -46,6 +48,26 @@ async def root():
 @app.on_event("startup")
 async def startup():
     logger.info("🚀 Traditional graph built (Vue 3 output). Server port: %d", PORT)
+    try:
+        cleaned = await run_in_threadpool(kb.cleanup_orphans)
+        if cleaned.get("removed"):
+            logger.info("[Knowledge] 启动清理未完成入库残留: %d 个", len(cleaned["removed"]))
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 启动清理残留失败 (忽略): %s", error)
+    try:
+        warm = await run_in_threadpool(kb.warmup_runtime)
+        logger.info(
+            "[Knowledge] 启动预热完成: 稀疏索引 %d 篇 (补建=%s), 向量模型预热=%s (%.2fs), 向量库预热=%s (%.2fs), 总耗时 %.2fs",
+            int(warm.get("sparseDocs") or 0),
+            bool(warm.get("sparseBuilt")),
+            bool(warm.get("embedderWarmed")),
+            float(warm.get("embedderLoadSeconds") or 0.0),
+            bool(warm.get("chromaWarmed")),
+            float(warm.get("chromaLoadSeconds") or 0.0),
+            float(warm.get("seconds") or 0.0),
+        )
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 启动预热失败 (忽略): %s", error)
 
 
 if __name__ == "__main__":

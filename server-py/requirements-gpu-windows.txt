@@ -1,0 +1,10 @@
+# Windows 本机可选：启用 DirectML GPU 加速知识库文档向量化
+# 注意：onnxruntime-directml 与 CPU 版 onnxruntime 共用模块文件，需先卸载 CPU 版再安装本文件：
+#   .venv\Scripts\pip uninstall -y onnxruntime
+#   .venv\Scripts\pip install -r requirements-gpu-windows.txt
+# 后端启动时自动检测 DmlExecutionProvider，不可用时回退 CPU；可用 KNOWLEDGE_EMBED_DEVICE=cpu 强制 CPU
+# 首次启用时会用 onnx + onnxconverter-common 把 model_optimized.onnx 转成 FP16 + CLS-only 的
+# model_dml_fp16.onnx（结果缓存到模型目录，之后启动直接复用）
+onnxruntime-directml==1.24.4
+onnx==1.24.0
+onnxconverter-common==1.16.0

@@ -164,6 +164,35 @@ export interface KnowledgeDocumentsResponse {
   chunkOverlap: number;
 }
 
+/** 知识库后台入库任务状态: 排队 -> 解析 -> 向量化并写入 -> 完成/失败 */
+export type KnowledgeJobStatus = 'queued' | 'parsing' | 'embedding' | 'completed' | 'failed';
+
+export interface KnowledgeUploadJob {
+  jobId: string;
+  documentId?: string | null;
+  documentName: string;
+  size: number;
+  status: KnowledgeJobStatus;
+  progress: number;
+  message: string;
+  embeddedChunks: number;
+  storedChunks: number;
+  processedChunks: number;
+  totalChunks: number;
+  etaSeconds?: number | null;
+  throughput?: number | null;
+  error?: string | null;
+  document?: KnowledgeDocument | null;
+  /** 相同内容文档已存在知识库时后端会直接复用已有索引, 不会重复入库 */
+  duplicate?: boolean;
+  queuePosition?: number;
+  createdAt: number;
+  startedAt?: number | null;
+  updatedAt?: number;
+  finishedAt?: number | null;
+  elapsedMs?: number;
+}
+
 export function isFigmaUrl(content: string): boolean {
   return FIGMA_URL_REGEX.test(content);
 }

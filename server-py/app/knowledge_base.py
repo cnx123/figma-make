@@ -14,11 +14,13 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -26,9 +28,11 @@ import urllib.request
 import uuid
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from langchain_core.embeddings import Embeddings
+
+from . import knowledge_sparse
 
 logger = logging.getLogger("server.knowledge")
 
@@ -54,6 +58,25 @@ SEPARATORS = [
 
 EMBEDDING_MODEL_NAME = os.getenv("KNOWLEDGE_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
 VECTOR_DIM = int(os.getenv("KNOWLEDGE_VECTOR_DIM", "512"))
+# 入库流水线: 分批向量化, 边算边累积到写库批次后立即写入 Chroma
+# (不再等整篇文档全部向量化完再统一写库, 避免数万条向量常驻内存, 也能实时上报进度)
+EMBED_BATCH_SIZE = max(16, int(os.getenv("KNOWLEDGE_EMBED_BATCH_SIZE", "128")))
+# 写库批次与一个 DirectML 推理窗口 (4096) 对齐: 每窗 1 次 Chroma add;
+# 实测 45k 向量批大小 2048 -> 4096, 写库 28.0s -> 24.3s (约 -13%)
+EMBED_WRITE_BATCH_SIZE = max(128, min(4096, int(os.getenv("KNOWLEDGE_EMBED_WRITE_BATCH_SIZE", "4096"))))
+# HNSW 查询扩搜参数: Chroma 默认 ef_search=100 在 9 万+ 片段的新索引上稠密检索
+# 近似召回偏低 (Top12 命中 0/14, 精确余弦为 5/14); 提升到 1000 后稠密 Top12
+# 命中恢复到 4/14, 不带 where 过滤的单次查询仍约 20ms, 混合检索约 37ms。
+HNSW_EF_SEARCH = max(16, int(os.getenv("KNOWLEDGE_HNSW_EF_SEARCH", "1000")))
+# 删除大文档 (如 10MB / 9 万+ 片段) 后 Chroma 的 HNSW 图与 SQLite 会留下大量空洞,
+# 继续写入会从 ~0.4ms/条 恶化到 10ms+/条; 删除达到该片段数时重建集合回收空间 (只搬运剩余向量, 不重新向量化)。
+COMPACT_DELETE_MIN_CHUNKS = max(512, int(os.getenv("KNOWLEDGE_COMPACT_DELETE_MIN_CHUNKS", "4096")))
+# 删除大文档时若剩余片段较少, 直接从旧集合复制剩余片段到新集合再替换, 跳过
+# Chroma 逐条 delete(where) (9 万条约 8s) 与二次重建; 剩余片段超过该阈值时仍走逐条删除。
+COMPACT_COPY_MAX_CHUNKS = max(512, int(os.getenv("KNOWLEDGE_COMPACT_COPY_MAX_CHUNKS", "8192")))
+
+# 入库进度回调: 接收 {status, totalChunks, embeddedChunks, storedChunks, documentId, ...}
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 # 默认模型从 ModelScope 下载 ONNX 文件 (国内可直连, 不依赖 HuggingFace)
 MODELSCOPE_REPO = os.getenv("KNOWLEDGE_MODELSCOPE_REPO", "Qdrant/bge-small-zh-v1.5")
@@ -97,6 +120,13 @@ def files_dir() -> Path:
 
 def chroma_dir() -> Path:
     d = data_dir() / "chroma"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def sparse_dir() -> Path:
+    """BM25 稀疏索引持久化目录 (每篇文档一个子目录)"""
+    d = data_dir() / "sparse"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -275,11 +305,8 @@ _NUMBERED_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){1,3})[、.\s]+[^\s。！？�
 _HASH_HEADING_RE = re.compile(r"^(#{1,4})\s+\S")
 
 
-def _heading_level(paragraph: Any) -> int | None:
-    try:
-        style_name = (paragraph.style.name or "").strip() if paragraph.style else ""
-    except Exception:  # noqa: BLE001
-        style_name = ""
+def _heading_level_from_name(style_name: str | None) -> int | None:
+    style_name = (style_name or "").strip()
     if not style_name:
         return None
     low = style_name.lower()
@@ -289,6 +316,14 @@ def _heading_level(paragraph: Any) -> int | None:
     if match:
         return int(match.group(1))
     return None
+
+
+def _heading_level(paragraph: Any) -> int | None:
+    try:
+        style_name = (paragraph.style.name or "").strip() if paragraph.style else ""
+    except Exception:  # noqa: BLE001
+        style_name = ""
+    return _heading_level_from_name(style_name)
 
 
 def _heuristic_heading_level(text: str) -> int | None:
@@ -323,6 +358,8 @@ def _table_to_text(table: Any) -> str:
 def load_docx_sections(path: Path) -> tuple[str, list[dict[str, Any]]]:
     """读取 Word 文档的章节结构, 返回 (文档标题, [{path: [标题路径], text: 正文}...])"""
     from docx import Document
+    from docx.enum.style import WD_STYLE_TYPE
+    from docx.oxml.ns import qn
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
@@ -331,6 +368,38 @@ def load_docx_sections(path: Path) -> tuple[str, list[dict[str, Any]]]:
     stack: list[tuple[int, str]] = []
     sections: list[dict[str, Any]] = []
     body_lines: list[str] = []
+
+    # 一次建立 styleId -> 样式名 映射: python-docx 的 paragraph.style 每次都会遍历样式表,
+    # 数万段落的文档会呈 O(段落数 × 样式数) 累计到几十秒; 直接读 w:pStyle/@w:val 查缓存可降到线性。
+    style_name_by_id: dict[str, str] = {}
+    try:
+        for st in document.styles:
+            if st.type == WD_STYLE_TYPE.PARAGRAPH:
+                style_name_by_id[st.style_id] = (st.name or "").strip()
+    except Exception:  # noqa: BLE001
+        style_name_by_id = {}
+
+    default_style_name = ""
+    try:
+        default_style = document.styles.default(WD_STYLE_TYPE.PARAGRAPH)
+        default_style_name = (default_style.name or "").strip() if default_style is not None else ""
+    except Exception:  # noqa: BLE001
+        default_style_name = ""
+
+    def style_name_of(paragraph: Paragraph) -> str:
+        pPr = paragraph._p.pPr
+        pStyle = pPr.find(qn("w:pStyle")) if pPr is not None else None
+        style_id = pStyle.get(qn("w:val")) if pStyle is not None else ""
+        if style_id:
+            if style_id in style_name_by_id:
+                return style_name_by_id[style_id]
+            # 未在收集到的样式表里 (如样式继承/局部样式) 回退原始解析
+            try:
+                return (paragraph.style.name or "").strip()
+            except Exception:  # noqa: BLE001
+                return ""
+        # 未显式指定样式时沿用段落默认样式名
+        return default_style_name
 
     def flush_section() -> None:
         nonlocal body_lines
@@ -350,7 +419,7 @@ def load_docx_sections(path: Path) -> tuple[str, list[dict[str, Any]]]:
             text = re.sub(r"[ \t\u3000]+", " ", block.text or "").strip()
             if not text:
                 continue
-            level = _heading_level(block)
+            level = _heading_level_from_name(style_name_of(block))
             if level is None:
                 level = _heuristic_heading_level(text)
             if level is not None:
@@ -470,44 +539,163 @@ def ensure_model_files() -> Path:
     return model_dir
 
 
+def _embedding_device() -> str:
+    """向量模型执行设备: 'dml' (Windows DirectML GPU 加速) 或 'cpu'。
+
+    可用环境变量 KNOWLEDGE_EMBED_DEVICE=cpu 强制使用 CPU; 未安装 onnxruntime-directml 时自动走 CPU。
+    """
+    pref = (os.getenv("KNOWLEDGE_EMBED_DEVICE") or "auto").strip().lower()
+    if pref == "cpu":
+        return "cpu"
+    try:
+        import onnxruntime as ort
+
+        providers = set(ort.get_available_providers())
+    except Exception:  # noqa: BLE001
+        return "cpu"
+    if pref == "dml" or "DmlExecutionProvider" in providers:
+        return "dml" if "DmlExecutionProvider" in providers else "cpu"
+    return "cpu"
+
+
 class LocalChineseEmbeddings(Embeddings):
-    """LangChain Embeddings 封装: fastembed + bge-small-zh-v1.5 (ONNX, 512 维)"""
+    """LangChain Embeddings 封装: bge-small-zh-v1.5 (ONNX, 512 维).
+
+    Windows 检测到 onnxruntime-directml 时优先使用 :class:`DmlFp16Embedder`
+    (DirectML GPU + FP16 + 仅输出 CLS 向量 + 定长桶批处理); 不可用时回退到
+    fastembed DirectML, 再回退 CPU.
+    """
 
     def __init__(self, model_name: str = EMBEDDING_MODEL_NAME) -> None:
         self.model_name = model_name
         self._model: Any = None
+        self._dml_runner: Any = None
+        self._device: str = "cpu"
         self._lock = threading.Lock()
 
-    def _get_model(self):
-        if self._model is None:
-            with self._lock:
-                if self._model is None:
-                    from fastembed import TextEmbedding
+    def _ensure_loaded(self) -> None:
+        if self._model is not None or self._dml_runner is not None:
+            return
+        with self._lock:
+            if self._model is not None or self._dml_runner is not None:
+                return
+            from fastembed import TextEmbedding
 
-                    kwargs: dict[str, Any] = {"model_name": self.model_name}
-                    model_dir = ensure_model_files()
-                    ready = all(
-                        (model_dir / name).exists() and (model_dir / name).stat().st_size > 0
-                        for name in DEFAULT_MODEL_FILES
-                    )
-                    if ready:
-                        kwargs["specific_model_path"] = str(model_dir)
-                    logger.info("[Knowledge] 加载向量模型 %s", self.model_name)
+            kwargs: dict[str, Any] = {"model_name": self.model_name}
+            model_dir = ensure_model_files()
+            ready = all(
+                (model_dir / name).exists() and (model_dir / name).stat().st_size > 0
+                for name in DEFAULT_MODEL_FILES
+            )
+            if ready:
+                kwargs["specific_model_path"] = str(model_dir)
+            device = _embedding_device()
+            if device == "dml":
+                # 1) 首选: 自研 DirectML FP16 + CLS-only 定长桶推理器
+                if ready:
+                    try:
+                        from .knowledge_embed_dml import DmlFp16Embedder
+
+                        self._dml_runner = DmlFp16Embedder(model_dir, hidden_size=VECTOR_DIM)
+                        self._device = "dml"
+                        logger.info(
+                            "[Knowledge] 加载向量模型 %s (DirectML GPU 加速 · DmlExecutionProvider · FP16/CLS 优化)",
+                            self.model_name,
+                        )
+                        return
+                    except Exception as error:  # noqa: BLE001
+                        logger.warning(
+                            "[Knowledge] DirectML FP16 推理器初始化失败, 回退 fastembed DirectML: %s",
+                            error,
+                        )
+                # 2) 次选: fastembed DirectML
+                logger.info("[Knowledge] 加载向量模型 %s (DirectML GPU 加速)", self.model_name)
+                try:
+                    self._model = TextEmbedding(**kwargs, providers=["DmlExecutionProvider"])
+                    self._device = "dml"
+                except Exception as error:  # noqa: BLE001
+                    logger.warning("[Knowledge] DirectML 初始化失败, 回退 CPU: %s", error)
                     self._model = TextEmbedding(**kwargs)
+                    self._device = "cpu"
+            else:
+                logger.info("[Knowledge] 加载向量模型 %s (CPU)", self.model_name)
+                self._model = TextEmbedding(**kwargs)
+                self._device = "cpu"
+
+    def _get_model(self):
+        self._ensure_loaded()
         return self._model
+
+    @property
+    def device(self) -> str:
+        """当前实际使用的推理设备 ('dml' 或 'cpu')"""
+        self._ensure_loaded()
+        return self._device
+
+    @property
+    def uses_dml_runner(self) -> bool:
+        self._ensure_loaded()
+        return self._dml_runner is not None
+
+    def iter_embed_windows(
+        self,
+        texts: list[str],
+        progress_cb: Any = None,
+    ):
+        """按原顺序分窗 yield (起始下标, float32 向量矩阵), 供入库流式写库使用."""
+        import numpy as np
+
+        self._ensure_loaded()
+        if self._dml_runner is not None:
+            yield from self._dml_runner.iter_windows(texts, progress_cb=progress_cb)
+            return
+        window_size = max(EMBED_BATCH_SIZE, EMBED_WRITE_BATCH_SIZE)
+        for window_start in range(0, len(texts), window_size):
+            window = texts[window_start:window_start + window_size]
+            blocks = []
+            for offset in range(0, len(window), EMBED_BATCH_SIZE):
+                batch = window[offset:offset + EMBED_BATCH_SIZE]
+                blocks.append(self.embed_batch(batch))
+                if progress_cb is not None:
+                    progress_cb(window_start + offset + len(batch))
+            vectors = np.concatenate(blocks, axis=0) if len(blocks) > 1 else blocks[0]
+            yield window_start, vectors
+
+    def embed_batch(self, texts: list[str]):
+        """单批文本一次性向量化, 返回 numpy float32 矩阵 (跳过逐条 tolist, 也便于 Chroma 直接消费)"""
+        import numpy as np
+
+        if not texts:
+            return np.zeros((0, VECTOR_DIM), dtype=np.float32)
+        self._ensure_loaded()
+        if self._dml_runner is not None:
+            return self._dml_runner.embed_texts(texts)
+        model = self._get_model()
+        vectors = [vec for vec in model.embed(texts)]
+        if not vectors:
+            return np.zeros((0, VECTOR_DIM), dtype=np.float32)
+        return np.asarray(vectors, dtype=np.float32)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        model = self._get_model()
+        import numpy as np
+
+        self._ensure_loaded()
+        if self._dml_runner is not None:
+            blocks = [vectors for _, vectors in self._dml_runner.iter_windows(texts, window_size=512)]
+            return np.concatenate(blocks, axis=0).tolist() if blocks else []
         vectors: list[list[float]] = []
-        batch_size = 32
+        batch_size = EMBED_BATCH_SIZE
         for start in range(0, len(texts), batch_size):
             batch = texts[start:start + batch_size]
-            vectors.extend(vec.tolist() for vec in model.embed(batch))
+            vectors.extend(self.embed_batch(batch).tolist())
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
+        self._ensure_loaded()
+        if self._dml_runner is not None:
+            return self._dml_runner.embed_query(text)
         return self.embed_documents([text])[0]
 
 
@@ -530,16 +718,119 @@ def get_embeddings() -> LocalChineseEmbeddings:
 
 _chroma_lock = threading.Lock()
 _collection: Any = None
+_chroma_client: Any = None
 # 文档入库/删除串行执行, 避免 manifest 与向量库状态不一致
 _write_lock = threading.Lock()
-# 索引版本号: 入库/删除/重建后递增, 用于失效关键词 BM25 缓存
+# 删除文档后的向量清理/重建放到单线程后台执行, DELETE 接口先移除清单与文件并立即返回;
+# 向量清理与写入共用 _write_lock 串行执行, 保证集合重建不与入库写库并发。
+_maintenance_executor = None
+_maintenance_executor_lock = threading.Lock()
+# 索引版本号: 入库/删除/重建后递增, 用于失效多文档组合视图缓存
 _index_generation = 0
-# index_generation, corpus, key->index 映射, 各片段词频, 文档频率, 平均长度
-_sparse_cache: dict[str, tuple[int, list[dict[str, Any]], dict[tuple[Any, Any], int], list[Counter], dict[str, int], float]] = {}
+# 多文档组合视图缓存: cache_key -> (index_generation, SparseIndexView)
+_sparse_cache: dict[str, tuple[int, knowledge_sparse.SparseIndexView]] = {}
+# 单篇文档稀疏索引内存缓存: docId -> SparseDocIndex (首次从磁盘加载后常驻)
+_sparse_docs: dict[str, knowledge_sparse.SparseDocIndex] = {}
+_sparse_load_events: dict[str, threading.Event] = {}
+_sparse_lock = threading.RLock()
+
+
+def _evict_sparse_doc(doc_id: str) -> None:
+    """移除单篇文档的内存稀疏索引并清理组合视图缓存"""
+    with _sparse_lock:
+        doc = _sparse_docs.pop(doc_id, None)
+    if doc is not None:
+        try:
+            doc.close()
+        except Exception:  # noqa: BLE001
+            pass
+    with _sparse_lock:
+        _sparse_cache.clear()
+
+
+def reset_sparse_caches() -> None:
+    """清空全部内存稀疏索引与组合视图 (测试/压测模拟重启后的冷缓存用)"""
+    with _sparse_lock:
+        docs = list(_sparse_docs.values())
+        _sparse_docs.clear()
+        _sparse_cache.clear()
+        _sparse_load_events.clear()
+    for doc in docs:
+        try:
+            doc.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def sparse_cache_info() -> dict[str, Any]:
+    with _sparse_lock:
+        return {
+            "cachedDocs": sorted(_sparse_docs.keys()),
+            "cachedViews": sorted(_sparse_cache.keys()),
+            "memoryAvgdl": {doc_id: round(doc.avgdl, 3) for doc_id, doc in _sparse_docs.items()},
+        }
+
+
+def _remove_sparse_dir(doc_id: str) -> None:
+    target = sparse_dir() / doc_id
+    if not target.exists():
+        return
+    for attempt in range(4):
+        try:
+            shutil.rmtree(target)
+            return
+        except OSError:
+            if attempt == 3:
+                logger.warning("[Knowledge] 删除稀疏索引目录失败 (忽略): %s", target)
+            else:
+                time.sleep(0.05)
+
+
+def _new_chroma_schema():
+    """新集合的 Schema: cosine 距离 + HNSW ef_search, 并关闭 #document 全文倒排索引。
+
+    新入库链路不再把片段全文写进 Chroma (原文由稀疏索引 texts.bin 提供), 但 Chroma
+    默认仍会给 #document 建 FTS5 索引 (每条占约 4KB 页面, 删除后也不回收), 是写库
+    慢和库膨胀的主要来源之一; 显式关闭后只保留向量与元数据索引。
+    """
+    from chromadb.api.types import Schema, FtsIndexConfig, VectorIndexConfig, HnswIndexConfig
+
+    schema = Schema()
+    schema.delete_index(config=FtsIndexConfig(), key="#document")
+    schema.create_index(config=VectorIndexConfig(space="cosine", hnsw=HnswIndexConfig(ef_search=HNSW_EF_SEARCH)))
+    return schema
+
+
+def _cleanup_unused_chroma_segment_dirs() -> int:
+    """删除 Chroma 集合重建后残留在磁盘上的旧 HNSW segment 目录 (仅保留当前 segments 表引用项)。
+
+    返回仍未能删除的旧目录数量 (Windows 下旧句柄尚未释放时 rmtree 会失败, 可重试)。
+    """
+    import sqlite3
+
+    root = chroma_dir()
+    db = root / "chroma.sqlite3"
+    if not db.exists():
+        return 0
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        active = {row[0] for row in con.execute("select id from segments")}
+        con.close()
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 读取 Chroma segments 失败, 跳过旧目录清理: %s", error)
+        return 0
+    leftover = 0
+    for child in root.iterdir():
+        if child.is_dir() and child.name not in active:
+            try:
+                shutil.rmtree(child)
+            except OSError:
+                leftover += 1
+    return leftover
 
 
 def get_collection():
-    global _collection
+    global _collection, _chroma_client
     if _collection is None:
         with _chroma_lock:
             if _collection is None:
@@ -551,11 +842,379 @@ def get_collection():
                     path=str(chroma_dir()),
                     settings=Settings(anonymized_telemetry=False, allow_reset=False),
                 )
-                _collection = client.get_or_create_collection(
-                    name=COLLECTION_NAME,
-                    metadata={"hnsw:space": "cosine"},
-                )
+                _chroma_client = client
+                try:
+                    collection = client.get_collection(name=COLLECTION_NAME)
+                except Exception:  # noqa: BLE001
+                    collection = client.create_collection(name=COLLECTION_NAME, schema=_new_chroma_schema())
+                try:
+                    hnsw_cfg = (collection.configuration or {}).get("hnsw") or {}
+                    current_ef = int(hnsw_cfg.get("ef_search") or 0)
+                    if current_ef != HNSW_EF_SEARCH:
+                        collection.modify(configuration={"hnsw": {"ef_search": HNSW_EF_SEARCH}})
+                        # modify 后重新取 collection, 确保当前进程的查询句柄立即生效
+                        collection = client.get_collection(name=COLLECTION_NAME)
+                        logger.info(
+                            "[Knowledge] HNSW ef_search 已调整: %s -> %s",
+                            current_ef, HNSW_EF_SEARCH,
+                        )
+                except Exception as error:  # noqa: BLE001
+                    logger.warning("[Knowledge] 调整 HNSW ef_search 失败 (保持原配置): %s", error)
+                _collection = collection
+                # 启动时清理上次删除/重建遗留的旧 HNSW segment 目录 (新进程不会映射旧文件)
+                try:
+                    _cleanup_unused_chroma_segment_dirs()
+                except Exception as error:  # noqa: BLE001
+                    logger.debug("[Knowledge] 启动清理旧 Chroma 目录失败 (忽略): %s", error)
     return _collection
+
+
+def compact_collection(
+    keep_doc_ids: list[str] | None = None,
+    expected_live: int | None = None,
+) -> dict[str, Any]:
+    """重建 Chroma 集合, 回收大文档删除后 HNSW 图/SQLite 的空间与删除标记。
+
+    两种模式:
+    - keep_doc_ids 为 None: 复制旧集合中所有存活片段 (调用方已先 delete)。
+    - keep_doc_ids 为列表: 不调用旧集合 delete, 只复制列出的剩余文档片段到新集合后
+      直接替换旧集合; 删除 10MB 单文档且剩余片段较少时, 跳过 Chroma 逐条删除 (约 8s)。
+
+    只搬运已存向量与元数据, 不重新向量化, 不改动原文/稀疏索引;
+    调用方需持有 _write_lock。
+    """
+    global _collection
+    import numpy as np
+
+    t0 = time.perf_counter()
+    old_coll = get_collection()
+    live_before = int(expected_live) if expected_live is not None else int(old_coll.count())
+    client = _chroma_client
+    if client is None:
+        raise RuntimeError("Chroma 客户端尚未初始化")
+    tmp_name = f"{COLLECTION_NAME}_compact_tmp"
+    try:
+        client.delete_collection(name=tmp_name)
+    except Exception:  # noqa: BLE001
+        pass
+    tmp = client.create_collection(name=tmp_name, schema=_new_chroma_schema())
+    copied = 0
+    old_deleted = False
+    try:
+        page = 4096 if keep_doc_ids is not None else 2048
+        if keep_doc_ids is not None:
+            doc_filters = [{"docId": str(doc_id)} for doc_id in keep_doc_ids if doc_id]
+        else:
+            doc_filters = [None]
+        for where in doc_filters:
+            offset = 0
+            while True:
+                kwargs: dict[str, Any] = {"include": ["embeddings", "metadatas"], "limit": page, "offset": offset}
+                if where is not None:
+                    kwargs["where"] = where
+                res = old_coll.get(**kwargs)
+                ids = res.get("ids") or []
+                if not ids:
+                    break
+                embeddings = res.get("embeddings")
+                embeddings = np.asarray(embeddings, dtype=np.float32) if embeddings is not None else None
+                if embeddings is None or len(embeddings) != len(ids):
+                    raise RuntimeError("重建向量库时读取 embeddings 数量异常")
+                tmp.add(
+                    ids=ids,
+                    embeddings=embeddings,
+                    metadatas=res.get("metadatas") or [None] * len(ids),
+                )
+                copied += len(ids)
+                offset += len(ids)
+                if len(ids) < page:
+                    break
+        if copied != live_before:
+            raise RuntimeError(f"重建向量库条数不一致: live={live_before} copied={copied}")
+        try:
+            client.delete_collection(name=COLLECTION_NAME)
+            old_deleted = True
+        except Exception:
+            raise
+        tmp.modify(name=COLLECTION_NAME)
+    except Exception:
+        # 旧集合尚未删除时清理临时集合, 避免残留; 旧集合保持可用
+        if not old_deleted:
+            try:
+                client.delete_collection(name=tmp_name)
+            except Exception:
+                pass
+        raise
+    new_coll = client.get_collection(name=COLLECTION_NAME)
+    try:
+        new_coll.modify(configuration={"hnsw": {"ef_search": HNSW_EF_SEARCH}})
+        new_coll = client.get_collection(name=COLLECTION_NAME)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 重建后调整 HNSW ef_search 失败 (保持原配置): %s", error)
+    _collection = new_coll
+    # 显式释放旧集合/临时句柄; Windows 上旧 HNSW 文件可能仍被内存映射,
+    # 这里只做一次非阻塞清理, 删除失败时留到下次启动由启动清理回收, 不再 sleep 等待。
+    old_coll = None
+    tmp = None
+    import gc
+
+    gc.collect()
+    leftover = 0
+    try:
+        leftover = _cleanup_unused_chroma_segment_dirs()
+    except Exception as error:  # noqa: BLE001
+        logger.debug("[Knowledge] 清理旧 Chroma 目录失败 (忽略): %s", error)
+    if leftover:
+        logger.info("[Knowledge] 旧向量段目录将在下次启动时清理: %d 个", leftover)
+    info = {
+        "liveChunks": copied,
+        "elapsedSeconds": round(time.perf_counter() - t0, 2),
+        "chromaBytes": _dir_size_bytes(chroma_dir()),
+        "mode": "copy-remaining" if keep_doc_ids is not None else "compact",
+    }
+    logger.info("[Knowledge] 向量库已重建回收: %d 片段 | 模式=%s | 耗时 %.2fs | 目录 %.1f MB",
+                copied, info["mode"], info["elapsedSeconds"], info["chromaBytes"] / 1024 / 1024)
+    return info
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for item in path.rglob("*"):
+            if item.is_file():
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+# ---------------------------------------------------------------------------
+# BM25 稀疏索引持久化: 构建 / 加载 / 预热
+# ---------------------------------------------------------------------------
+
+def _build_sparse_from_collection(doc_id: str) -> "knowledge_sparse.SparseDocIndex | None":
+    """从 Chroma 拉取单篇文档全部片段并构建持久化稀疏索引 (旧数据首次升级/文件缺失时兜底)"""
+    collection = get_collection()
+    result = _fetch_all_rows(collection, where={"docId": doc_id}, include=["documents", "metadatas"])
+    ids = result.get("ids") or []
+    documents = result.get("documents") or []
+    metadatas = result.get("metadatas") or []
+    if not ids:
+        return None
+    doc_name = ""
+    for meta in metadatas:
+        meta = meta or {}
+        doc_name = str(meta.get("docName") or "")
+        if doc_name:
+            break
+    if not doc_name:
+        manifest_doc = next((d for d in _read_manifest() if d.get("id") == doc_id), None)
+        doc_name = str((manifest_doc or {}).get("name") or doc_id)
+    rows: list[tuple[int, str, str]] = []
+    if any(str(text or "").strip() for text in documents):
+        # 旧数据: Chroma 中保存了 fragments 原文
+        for text, meta in zip(documents, metadatas):
+            meta = meta or {}
+            try:
+                chunk_index = int(meta.get("chunkIndex") or 0)
+            except (TypeError, ValueError):
+                chunk_index = 0
+            rows.append((chunk_index, str(text or ""), str(meta.get("docName") or doc_name)))
+        rows.sort(key=lambda item: item[0])
+    else:
+        # 新数据: Chroma 只存向量/元数据, 原文从持久化保存的原始 docx 重新解析切分
+        stored_path = files_dir() / f"{doc_id}.docx"
+        if not stored_path.exists():
+            return None
+        _char_count, chunks = prepare_docx_chunks(stored_path)
+        rows = [(i, str(text), doc_name) for i, text in enumerate(chunks)]
+    knowledge_sparse.build_sparse_artifacts(
+        sparse_dir(),
+        doc_id,
+        doc_name,
+        [item[0] for item in rows],
+        [item[1] for item in rows],
+    )
+    return knowledge_sparse.SparseDocIndex.load(sparse_dir() / doc_id)
+
+
+def _get_or_load_sparse_doc(doc_id: str) -> "knowledge_sparse.SparseDocIndex | None":
+    """获取单篇文档的稀疏索引: 内存缓存 -> 磁盘持久化文件 -> 从 Chroma 重建兜底"""
+    doc_id = str(doc_id or "").strip()
+    if not valid_doc_id(doc_id):
+        return None
+    with _sparse_lock:
+        cached = _sparse_docs.get(doc_id)
+        if cached is not None:
+            return cached
+        event = _sparse_load_events.get(doc_id)
+        if event is None:
+            event = threading.Event()
+            _sparse_load_events[doc_id] = event
+            is_loader = True
+        else:
+            is_loader = False
+    if not is_loader:
+        # 并发首问: 等另一个线程把同篇文档加载/构建完, 不重复加载
+        event.wait(timeout=180)
+        with _sparse_lock:
+            cached = _sparse_docs.get(doc_id)
+        return cached
+    try:
+        path = sparse_dir() / doc_id
+        index: "knowledge_sparse.SparseDocIndex | None" = None
+        if (path / "meta.json").exists():
+            try:
+                index = knowledge_sparse.SparseDocIndex.load(path)
+            except Exception as error:  # noqa: BLE001
+                logger.warning("[Knowledge] 稀疏索引损坏, 将从向量库重建: %s (%s)", doc_id, error)
+        if index is None:
+            t0 = time.perf_counter()
+            index = _build_sparse_from_collection(doc_id)
+            if index is not None:
+                logger.info(
+                    "[Knowledge] 已从向量库补建稀疏索引: %s | 耗时 %.1fs",
+                    doc_id, time.perf_counter() - t0,
+                )
+        if index is not None:
+            with _sparse_lock:
+                existing = _sparse_docs.get(doc_id)
+                if existing is not None:
+                    index.close()
+                    index = existing
+                else:
+                    _sparse_docs[doc_id] = index
+        return index
+    finally:
+        with _sparse_lock:
+            current = _sparse_load_events.get(doc_id)
+            if current is event:
+                _sparse_load_events.pop(doc_id, None)
+        event.set()
+
+
+def _start_sparse_build(
+    doc_id: str,
+    doc_name: str,
+    chunks: list[str],
+) -> tuple[threading.Thread, threading.Event, dict[str, Any]]:
+    """在后台线程构建并落盘稀疏索引 (解析完成后立即启动, 与向量化并行)"""
+    cancel = threading.Event()
+    result: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            result["meta"] = knowledge_sparse.build_sparse_artifacts(
+                sparse_dir(),
+                doc_id,
+                doc_name,
+                list(range(len(chunks))),
+                chunks,
+                cancel_event=cancel,
+            )
+        except knowledge_sparse.SparseBuildCancelled:
+            result["cancelled"] = True
+        except Exception as error:  # noqa: BLE001
+            result["error"] = error
+            logger.warning(
+                "[Knowledge] 后台稀疏索引构建失败: %s | %s: %s",
+                doc_id, type(error).__name__, error,
+            )
+
+    thread = threading.Thread(target=run, name=f"kb-sparse-{doc_id}", daemon=True)
+    thread.start()
+    return thread, cancel, result
+
+
+def _finish_sparse_build(
+    doc_id: str,
+    thread: threading.Thread,
+    cancel: threading.Event,
+    result: dict[str, Any],
+    cancel_on_wait: bool = False,
+) -> dict[str, Any] | None:
+    """等待后台稀疏索引构建完成 (正常入库时它早已在向量化期间完成)"""
+    if cancel_on_wait:
+        cancel.set()
+    if thread.is_alive():
+        t0 = time.perf_counter()
+        thread.join()
+        waited = time.perf_counter() - t0
+        if waited > 0.5:
+            logger.info("[Knowledge] 等待后台稀疏索引构建收尾: %s | %.1fs", doc_id, waited)
+    if result.get("cancelled") or result.get("error"):
+        return None
+    return result.get("meta")
+
+
+def _prewarm_sparse_docs(doc_ids: list[str]) -> dict[str, Any]:
+    """预热指定文档的稀疏索引到内存 (入库/重建完成后调用, 让首次提问直接命中)"""
+    t0 = time.perf_counter()
+    warmed = 0
+    for doc_id in doc_ids:
+        try:
+            doc = _get_or_load_sparse_doc(doc_id)
+            if doc is not None:
+                warmed += 1
+        except Exception as error:  # noqa: BLE001
+            logger.warning("[Knowledge] 预热稀疏索引失败 %s: %s", doc_id, error)
+    return {"warmed": warmed, "seconds": round(time.perf_counter() - t0, 3)}
+
+
+def warmup_runtime() -> dict[str, Any]:
+    """服务启动预热: 加载/补建全部文档稀疏索引, 预加载本地向量模型 (不触发联网下载)。"""
+    t0 = time.perf_counter()
+    result: dict[str, Any] = {
+        "sparseDocs": 0,
+        "sparseBuilt": False,
+        "embedderWarmed": False,
+    }
+    docs = _read_manifest()
+    for item in docs:
+        doc_id = str(item.get("id") or "")
+        if not valid_doc_id(doc_id):
+            continue
+        existed = (sparse_dir() / doc_id / "meta.json").exists()
+        try:
+            index = _get_or_load_sparse_doc(doc_id)
+            if index is not None:
+                result["sparseDocs"] += 1
+                if not existed:
+                    result["sparseBuilt"] = True
+        except Exception as error:  # noqa: BLE001
+            logger.warning("[Knowledge] 启动加载稀疏索引失败 %s: %s", doc_id, error)
+    # 预热整库组合视图, 避免首次整库检索再拼装
+    try:
+        _get_sparse_index([])
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 启动预热整库稀疏视图失败 (忽略): %s", error)
+    # 预加载向量模型并做一次真实 embed_query (触发 ONNX/DirectML 模型初始化, 避免首问再等)
+    warm_vector: list[float] | None = None
+    try:
+        model_file = _model_dir() / "model_optimized.onnx"
+        if model_file.exists():
+            t_model = time.perf_counter()
+            warm_vector = get_embeddings().embed_query("预热")
+            result["embedderWarmed"] = True
+            result["embedderLoadSeconds"] = round(time.perf_counter() - t_model, 3)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 启动预热向量模型失败 (忽略): %s", error)
+    # 预加载 Chroma 客户端/集合/HNSW 索引, 避免服务重启后首问再等 2~3 秒初始化
+    try:
+        t_chroma = time.perf_counter()
+        coll = get_collection()
+        coll.count()
+        if warm_vector is not None:
+            coll.query(query_embeddings=[warm_vector], n_results=1, include=["distances"])
+        result["chromaWarmed"] = True
+        result["chromaLoadSeconds"] = round(time.perf_counter() - t_chroma, 3)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 启动预热向量库失败 (忽略): %s", error)
+    result["seconds"] = round(time.perf_counter() - t0, 3)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -581,8 +1240,162 @@ def _clean_filename(filename: str) -> str:
     return name[:120] or "未命名文档.docx"
 
 
-def add_document(filename: str, content: bytes) -> dict[str, Any]:
-    """解析上传的 Word 文档 -> 章节感知语义切分 -> 向量化 -> 存入 Chroma, 返回文档信息"""
+def _stream_embed_and_add(
+    collection: Any,
+    doc_id: str,
+    name: str,
+    chunks: list[str],
+    progress_cb: ProgressCallback | None = None,
+) -> int:
+    """流式向量化 + 分批写库, 返回向量维度。
+
+    - GPU (DirectML) 按窗口 (4096 片段) 向量化, 每窗计算完立即写入 Chroma;
+    - 写库批次与窗口对齐 (默认 4096), 92k 向量约 23 次 add, 减少 HNSW 事务/同步开销;
+    - 写库放在主流程同步执行: 实测 Chroma add 在 Python 线程中长时间持有 GIL, 另开写库线程
+      与 GPU 推理并发反而让向量化从 92s 拖慢到 164s (总耗时比串行更差), 因此保持串行;
+    - 向量内存占用恒定为一个窗口 (~8MB), 并实时上报 片段数 / 百分比 / 剩余时间。
+    """
+    import numpy as np
+
+    total = len(chunks)
+    batch_size = EMBED_BATCH_SIZE
+    write_batch_size = max(batch_size, EMBED_WRITE_BATCH_SIZE)
+    state: dict[str, Any] = {"embedded": 0, "stored": 0, "dim": 0}
+    write_stats: dict[str, Any] = {"seconds": 0.0, "calls": 0}
+    pending: dict[str, Any] = {"start": None, "blocks": []}
+
+    def report() -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb({
+                "status": "embedding",
+                "embeddedChunks": state["embedded"],
+                "storedChunks": state["stored"],
+                "totalChunks": total,
+            })
+        except Exception as error:  # noqa: BLE001
+            logger.debug("[Knowledge] 进度回调异常: %s", error)
+
+    def flush_pending() -> None:
+        if pending["start"] is None or not pending["blocks"]:
+            return
+        start = int(pending["start"])
+        blocks = pending["blocks"]
+        vectors = blocks[0] if len(blocks) == 1 else np.concatenate(blocks, axis=0)
+        docs = chunks[start:start + len(vectors)]
+        pending["start"] = None
+        pending["blocks"] = []
+        count = len(docs)
+        t_add = time.perf_counter()
+        # Chroma 只保存向量 + 轻量元数据, 不再写入 380 字/条的 documents 文本
+        # (92000+ 条中文全文写入 SQLite/FTS 是写库主要耗时之一); 片段原文已由
+        # 持久化稀疏索引 texts.bin 保存, 检索命中时按 docId/chunkIndex 按需读取。
+        collection.add(
+            ids=[f"{doc_id}:{start + i}" for i in range(count)],
+            embeddings=vectors,
+            metadatas=[
+                {"docId": doc_id, "docName": name, "chunkIndex": start + i}
+                for i in range(count)
+            ],
+        )
+        write_stats["seconds"] += time.perf_counter() - t_add
+        write_stats["calls"] += 1
+        state["stored"] += count
+
+    embedder = get_embeddings()
+    t_pipeline_start = time.perf_counter()
+    last_report = [0.0]
+
+    def on_embedded(done: int) -> None:
+        state["embedded"] = done
+        now = time.perf_counter()
+        if done >= total or now - last_report[0] >= 0.2:
+            last_report[0] = now
+            report()
+
+    for window_start, window_vectors in embedder.iter_embed_windows(chunks, progress_cb=on_embedded):
+        window_docs = chunks[window_start:window_start + len(window_vectors)]
+        vectors_arr = np.ascontiguousarray(window_vectors, dtype=np.float32)
+        if vectors_arr.ndim != 2 or vectors_arr.shape[0] != len(window_docs):
+            raise RuntimeError("向量化返回结果数量异常")
+        if not state["dim"]:
+            state["dim"] = int(vectors_arr.shape[1])
+            if state["dim"] != VECTOR_DIM:
+                logger.warning("[Knowledge] 向量维度 %d 与配置 %d 不一致", state["dim"], VECTOR_DIM)
+        state["embedded"] = max(int(state["embedded"]), window_start + len(window_docs))
+        if pending["start"] is None:
+            pending["start"] = window_start
+        pending["blocks"].append(vectors_arr)
+        pending_count = sum(len(block) for block in pending["blocks"])
+        if pending_count >= write_batch_size:
+            flush_pending()
+        last_report[0] = time.perf_counter()
+        report()
+    flush_pending()
+
+    total_seconds = time.perf_counter() - t_pipeline_start
+    write_seconds = float(write_stats["seconds"])
+    embed_seconds = max(0.0, total_seconds - write_seconds)
+    if total:
+        logger.info(
+            "[Knowledge] 向量化完成: %d 片段 (已写库 %d) | 设备=%s | GPU向量化 %.1fs + 写库 %.1fs (%d 次 add) = %.1fs (等效 %.1f 片段/s)",
+            total, int(state["stored"]), getattr(embedder, "device", "unknown"),
+            embed_seconds, write_seconds, int(write_stats["calls"]),
+            total_seconds, total / max(total_seconds, 1e-6),
+        )
+    return int(state["dim"])
+
+
+_content_hash_cache: dict[str, tuple[int, int, str]] = {}
+
+
+def content_sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _stored_file_hash(path: Path) -> str:
+    stat = path.stat()
+    key = str(path)
+    cached = _content_hash_cache.get(key)
+    if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return cached[2]
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    _content_hash_cache[key] = (stat.st_size, stat.st_mtime_ns, digest)
+    return digest
+
+
+def find_duplicate_document(content: bytes) -> dict[str, Any] | None:
+    """按原始 docx 内容哈希查找已有文档; 重复上传直接复用已有向量索引。
+
+    向 Chroma HNSW 中重复插入完全相同的向量会引发严重的路径回退 (实测 92,875 条
+    相同向量写库从 ~75s 恶化到 ~301s), 因此上传前按 SHA-256 做内容去重。
+    """
+    wanted = content_sha256(content)
+    for doc in _read_manifest():
+        doc_id = str(doc.get("id") or "")
+        if not valid_doc_id(doc_id):
+            continue
+        if doc.get("contentHash") == wanted:
+            return doc
+        stored = files_dir() / f"{doc_id}.docx"
+        if not stored.exists():
+            continue
+        try:
+            if _stored_file_hash(stored) == wanted:
+                return doc
+        except OSError:
+            continue
+    return None
+
+
+def add_document(
+    filename: str,
+    content: bytes,
+    progress_cb: ProgressCallback | None = None,
+    doc_id: str | None = None,
+) -> dict[str, Any]:
+    """解析上传的 Word 文档 -> 章节感知语义切分 -> 流式向量化+并发写入 Chroma, 返回文档信息"""
     global _index_generation
     name = _clean_filename(filename)
     if not is_supported_document(name):
@@ -592,40 +1405,55 @@ def add_document(filename: str, content: bytes) -> dict[str, Any]:
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError(f"文件过大，单个文档不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB")
 
-    doc_id = f"doc-{_now_ms()}-{uuid.uuid4().hex[:6]}"
+    doc_id = doc_id or f"doc-{_now_ms()}-{uuid.uuid4().hex[:6]}"
+    if not valid_doc_id(doc_id):
+        raise ValueError("非法的文档 ID")
     stored_path = files_dir() / f"{doc_id}.docx"
+
+    def report(payload: dict[str, Any]) -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb(payload)
+        except Exception as error:  # noqa: BLE001
+            logger.debug("[Knowledge] 进度回调异常: %s", error)
 
     with _write_lock:
         stored_path.write_bytes(content)
         coll = None
+        sparse_thread: threading.Thread | None = None
+        sparse_cancel: threading.Event | None = None
+        sparse_result: dict[str, Any] = {}
+        t_start = time.time()
         try:
+            report({"status": "parsing", "documentId": doc_id})
             char_count, chunks = prepare_docx_chunks(stored_path)
             if not chunks:
                 raise ValueError("文档内容过短，无法切分出有效片段")
-            logger.info("[Knowledge] 解析完成: %s | 字符 %d | 片段 %d", name, char_count, len(chunks))
+            t_parse = time.time()
+            logger.info(
+                "[Knowledge] 解析完成: %s | 字符 %d | 片段 %d | 耗时 %.1fs",
+                name, char_count, len(chunks), t_parse - t_start,
+            )
+            report({
+                "status": "embedding",
+                "documentId": doc_id,
+                "totalChunks": len(chunks),
+                "embeddedChunks": 0,
+                "storedChunks": 0,
+            })
 
-            vectors = get_embeddings().embed_documents(chunks)
-            if vectors and len(vectors[0]) != VECTOR_DIM:
-                logger.warning("[Knowledge] 向量维度 %d 与配置 %d 不一致", len(vectors[0]), VECTOR_DIM)
-
+            # 解析完成后立即在后台构建稀疏索引 (与 5~6 分钟的向量化并行), 入库完成时即可直接加载
+            sparse_thread, sparse_cancel, sparse_result = _start_sparse_build(doc_id, name, chunks)
             coll = get_collection()
-            ids = [f"{doc_id}:{i}" for i in range(len(chunks))]
-            metadatas = [
-                {"docId": doc_id, "docName": name, "chunkIndex": i}
-                for i in range(len(chunks))
-            ]
-            # 分批写入, 避免单次请求过大
-            batch = 100
-            for start in range(0, len(chunks), batch):
-                end = start + batch
-                coll.add(
-                    ids=ids[start:end],
-                    embeddings=vectors[start:end],
-                    documents=chunks[start:end],
-                    metadatas=metadatas[start:end],
-                )
+            vector_dim = _stream_embed_and_add(coll, doc_id, name, chunks, progress_cb)
         except Exception:
+            if sparse_cancel is not None:
+                sparse_cancel.set()
+            if sparse_thread is not None:
+                sparse_thread.join(timeout=1.5)
             stored_path.unlink(missing_ok=True)
+            _remove_sparse_dir(doc_id)
             if coll is not None:
                 try:
                     coll.delete(where={"docId": doc_id})
@@ -633,17 +1461,23 @@ def add_document(filename: str, content: bytes) -> dict[str, Any]:
                     pass
             raise
 
+        # 向量化完成后, 稀疏索引后台线程通常已经完成; 等它落盘后再写 manifest, 保证对外可见时索引就绪
+        sparse_meta = None
+        if sparse_thread is not None and sparse_cancel is not None:
+            sparse_meta = _finish_sparse_build(doc_id, sparse_thread, sparse_cancel, sparse_result)
+
         now = _now_ms()
         doc = {
             "id": doc_id,
             "name": name,
             "size": len(content),
+            "contentHash": content_sha256(content),
             "charCount": char_count,
             "chunkCount": len(chunks),
             "chunkSize": CHUNK_SIZE,
             "chunkOverlap": CHUNK_OVERLAP,
             "embeddingModel": EMBEDDING_MODEL_NAME,
-            "vectorDim": len(vectors[0]) if vectors else VECTOR_DIM,
+            "vectorDim": vector_dim or VECTOR_DIM,
             "createdAt": now,
             "updatedAt": now,
         }
@@ -652,8 +1486,68 @@ def add_document(filename: str, content: bytes) -> dict[str, Any]:
         _write_manifest(docs)
         _index_generation += 1
         _sparse_cache.clear()
-        logger.info("[Knowledge] 入库完成: id=%s name=%s chunks=%d", doc_id, name, len(chunks))
+        t_done = time.time()
+        work_seconds = max(0.001, t_done - t_parse)
+        logger.info(
+            "[Knowledge] 入库耗时: 解析切分 %.1fs | 向量化+写入 %.1fs (等效 %.0f 片段/s) | 总计 %.1fs",
+            t_parse - t_start,
+            work_seconds,
+            len(chunks) / work_seconds,
+            t_done - t_start,
+        )
+        if sparse_meta is None:
+            logger.warning("[Knowledge] 稀疏索引未就绪, 将回退从向量库补建: %s", doc_id)
+        prewarm = _prewarm_sparse_docs([doc_id])
+        logger.info(
+            "[Knowledge] 入库完成: id=%s name=%s chunks=%d | 稀疏索引预热 %.2fs",
+            doc_id, name, len(chunks), float(prewarm.get("seconds") or 0.0),
+        )
         return doc
+
+
+def cleanup_orphans() -> dict[str, Any]:
+    """清理上次进程异常退出遗留的未完成入库文件与向量片段 (仅清理清单里不存在的 docId)"""
+    known = {str(d.get("id")) for d in _read_manifest() if d.get("id")}
+    removed: list[str] = []
+    for stored in files_dir().glob("doc-*.docx"):
+        doc_id = stored.stem
+        if doc_id in known:
+            continue
+        try:
+            get_collection().delete(where={"docId": doc_id})
+        except Exception as error:  # noqa: BLE001
+            logger.warning("[Knowledge] 清理残留向量失败 %s: %s", doc_id, error)
+        stored.unlink(missing_ok=True)
+        _remove_sparse_dir(doc_id)
+        removed.append(doc_id)
+    # 清理稀疏索引目录: 未在清单中的孤儿目录, 以及上次异常退出遗留的临时构建目录
+    _remove_sparse_orphans(known)
+    if removed:
+        logger.info("[Knowledge] 已清理未完成入库的残留文件: %s", removed)
+    return {"removed": removed}
+
+
+def _remove_sparse_orphans(known: set[str]) -> list[str]:
+    root = sparse_dir()
+    removed: list[str] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        name = entry.name
+        if name.startswith("."):
+            # .tmp-* / .old-*: 进程异常退出时未完成的构建
+            shutil.rmtree(entry, ignore_errors=True)
+            continue
+        if name not in known:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed.append(name)
+    if removed:
+        logger.info("[Knowledge] 已清理孤儿稀疏索引目录: %s", removed)
+    return removed
 
 
 def reindex_document(doc_id: str) -> dict[str, Any]:
@@ -672,42 +1566,44 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
         char_count, chunks = prepare_docx_chunks(stored_path)
         if not chunks:
             raise ValueError("文档内容过短，无法切分出有效片段")
-        vectors = get_embeddings().embed_documents(chunks)
-        coll = get_collection()
-        coll.delete(where={"docId": doc_id})
-        ids = [f"{doc_id}:{i}" for i in range(len(chunks))]
-        metadatas = [
-            {"docId": doc_id, "docName": doc.get("name"), "chunkIndex": i}
-            for i in range(len(chunks))
-        ]
-        batch = 100
-        for start in range(0, len(chunks), batch):
-            end = start + batch
-            coll.add(
-                ids=ids[start:end],
-                embeddings=vectors[start:end],
-                documents=chunks[start:end],
-                metadatas=metadatas[start:end],
-            )
-        now = _now_ms()
-        updated = {
-            **doc,
-            "charCount": char_count,
-            "chunkCount": len(chunks),
-            "chunkSize": CHUNK_SIZE,
-            "chunkOverlap": CHUNK_OVERLAP,
-            "embeddingModel": EMBEDDING_MODEL_NAME,
-            "vectorDim": len(vectors[0]) if vectors else VECTOR_DIM,
-            "updatedAt": now,
-        }
-        _write_manifest([updated if d.get("id") == doc_id else d for d in docs])
+        # 重建前先释放旧的内存稀疏索引 (避免 Windows 下旧目录文件句柄占用导致原子替换失败)
+        _evict_sparse_doc(doc_id)
+        sparse_thread, sparse_cancel, sparse_result = _start_sparse_build(doc_id, str(doc.get("name") or doc_id), chunks)
+        try:
+            coll = get_collection()
+            coll.delete(where={"docId": doc_id})
+            # 复用异步入库同一套流式链路: DirectML GPU 向量化 + 分批同步写库
+            vector_dim = _stream_embed_and_add(coll, doc_id, str(doc.get("name") or doc_id), chunks)
+            now = _now_ms()
+            updated = {
+                **doc,
+                "charCount": char_count,
+                "chunkCount": len(chunks),
+                "chunkSize": CHUNK_SIZE,
+                "chunkOverlap": CHUNK_OVERLAP,
+                "embeddingModel": EMBEDDING_MODEL_NAME,
+                "vectorDim": vector_dim or VECTOR_DIM,
+                "updatedAt": now,
+            }
+            _write_manifest([updated if d.get("id") == doc_id else d for d in docs])
+        except Exception:
+            sparse_cancel.set()
+            sparse_thread.join(timeout=1.5)
+            raise
+        sparse_meta = _finish_sparse_build(doc_id, sparse_thread, sparse_cancel, sparse_result)
         _index_generation += 1
         _sparse_cache.clear()
+        if sparse_meta is None:
+            # 新稀疏索引未生成时, 删掉旧文件避免与新片段错配, 首次提问会回退从向量库补建
+            _remove_sparse_dir(doc_id)
+            logger.warning("[Knowledge] 重建时稀疏索引未就绪, 将回退从向量库补建: %s", doc_id)
+        prewarm = _prewarm_sparse_docs([doc_id])
         logger.info(
-            "[Knowledge] 重建索引完成: id=%s name=%s chunks=%d",
+            "[Knowledge] 重建索引完成: id=%s name=%s chunks=%d | 稀疏索引预热 %.2fs",
             doc_id,
             doc.get("name"),
             len(chunks),
+            float(prewarm.get("seconds") or 0.0),
         )
         return updated
 
@@ -728,8 +1624,77 @@ def reindex_all_documents() -> dict[str, Any]:
     return {"reindexed": results, "total": len(results), "errors": errors}
 
 
-def delete_document(doc_id: str) -> bool:
-    """删除文档: 向量片段 + 原始文件 + 清单记录一并清理"""
+def _get_maintenance_executor():
+    global _maintenance_executor
+    if _maintenance_executor is None:
+        with _maintenance_executor_lock:
+            if _maintenance_executor is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _maintenance_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kb-maint")
+    return _maintenance_executor
+
+
+def _cleanup_deleted_doc_vectors(doc_id: str, removed_chunks: int, doc_name: str = "") -> None:
+    """后台清理已删除文档在 Chroma 中的向量, 并在剩余片段较少时重建回收。
+
+    - 剩余片段 <= COMPACT_COPY_MAX_CHUNKS: 只复制剩余文档到新集合后替换 (约 1s), 跳过逐条 delete;
+    - 剩余片段较多 (例如删 19MB 还剩 10MB 文档): 只执行 delete(where), 不再同步重建 9 万+ 片段
+      (重建 HNSW 需约 50s, 是删除耗时达到 1~2 分钟的主因); 删除标记由后续启动/小文档重建回收。
+    """
+    t0 = time.perf_counter()
+    with _write_lock:
+        docs = _read_manifest()
+        keep_ids = [str(d.get("id")) for d in docs if valid_doc_id(d.get("id"))]
+        keep_chunks = sum(int(d.get("chunkCount") or 0) for d in docs)
+        if removed_chunks >= COMPACT_DELETE_MIN_CHUNKS and keep_chunks <= COMPACT_COPY_MAX_CHUNKS:
+            try:
+                compact_collection(keep_doc_ids=keep_ids, expected_live=keep_chunks)
+                logger.info(
+                    "[Knowledge] 后台向量清理完成(快速重建): doc=%s name=%s 剩余=%s 耗时 %.2fs",
+                    doc_id, doc_name, keep_chunks, time.perf_counter() - t0,
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                logger.warning("[Knowledge] 后台快速重建失败, 回退逐条删除: %s", error)
+        try:
+            # 大文档逐条 delete(where) 在 Chroma 原生调用中会长时间占用 GIL, 若在 DELETE
+            # 响应发出前启动会拖住弹窗关闭和后续接口; 按 chunkIndex 分批删除, 每批之间短暂
+            # 让出执行权, 事件循环可及时发送响应和处理请求。
+            coll = get_collection()
+            batch_size = 4000
+            for start in range(0, max(removed_chunks, 0), batch_size):
+                end = min(removed_chunks, start + batch_size)
+                coll.delete(
+                    where={
+                        "$and": [
+                            {"docId": doc_id},
+                            {"chunkIndex": {"$gte": start}},
+                            {"chunkIndex": {"$lt": end}},
+                        ]
+                    }
+                )
+                time.sleep(0.01)
+            logger.info(
+                "[Knowledge] 后台向量清理完成: doc=%s name=%s removed=%s 耗时 %.2fs",
+                doc_id, doc_name, removed_chunks, time.perf_counter() - t0,
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.warning("[Knowledge] 后台删除向量片段失败: doc=%s error=%s", doc_id, error)
+
+
+def _delayed_cleanup_deleted_doc_vectors(doc_id: str, removed_chunks: int, doc_name: str = "") -> None:
+    """延迟启动后台清理, 先让 DELETE 响应写回浏览器并关闭确认弹窗, 再开始占用 Chroma/GIL 的重活。"""
+    time.sleep(0.35)
+    _cleanup_deleted_doc_vectors(doc_id, removed_chunks, doc_name)
+
+
+def delete_document(doc_id: str, wait: bool = True) -> bool:
+    """删除文档: 先移除清单/原始文件/稀疏索引, 再清理 Chroma 向量。
+
+    API 调用使用 wait=False: 文档立即从列表和检索范围消失, 向量清理/重建在后台线程执行,
+    避免删除 19MB (22 万+片段) 文档时同步等待 1~2 分钟。
+    """
     global _index_generation
     if not valid_doc_id(doc_id):
         return False
@@ -738,16 +1703,23 @@ def delete_document(doc_id: str) -> bool:
         doc = next((d for d in docs if d.get("id") == doc_id), None)
         if doc is None:
             return False
-        try:
-            get_collection().delete(where={"docId": doc_id})
-        except Exception as error:  # noqa: BLE001
-            logger.warning("[Knowledge] 删除向量片段失败: %s", error)
+        removed_chunks = int(doc.get("chunkCount") or 0)
+        remaining_docs = [d for d in docs if d.get("id") != doc_id]
         (files_dir() / f"{doc_id}.docx").unlink(missing_ok=True)
-        _write_manifest([d for d in docs if d.get("id") != doc_id])
+        _write_manifest(remaining_docs)
         _index_generation += 1
-        _sparse_cache.clear()
-        logger.info("[Knowledge] 已删除文档: id=%s name=%s", doc_id, doc.get("name"))
-        return True
+        _evict_sparse_doc(doc_id)
+        _remove_sparse_dir(doc_id)
+        doc_name = str(doc.get("name") or "")
+        logger.info(
+            "[Knowledge] 已删除文档: id=%s name=%s chunks=%s 向量清理=%s",
+            doc_id, doc_name, removed_chunks, "同步" if wait else "后台",
+        )
+    if wait:
+        _cleanup_deleted_doc_vectors(doc_id, removed_chunks, doc_name)
+    else:
+        _get_maintenance_executor().submit(_delayed_cleanup_deleted_doc_vectors, doc_id, removed_chunks, doc_name)
+    return True
 
 
 def _normalize_doc_ids(doc_id: str | None = None, doc_ids: list[str] | None = None) -> list[str]:
@@ -781,6 +1753,29 @@ def search(
     return search_by_vector(vector, top_k=top_k, doc_ids=_normalize_doc_ids(doc_id, doc_ids))
 
 
+def _fill_hit_texts(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从持久化稀疏索引的 texts.bin 按 (docId, chunkIndex) 按需读取命中片段原文"""
+    indexes: dict[str, Any] = {}
+    for hit in hits:
+        doc_id = str(hit.get("docId") or "")
+        if not doc_id:
+            hit["text"] = ""
+            continue
+        if doc_id not in indexes:
+            try:
+                indexes[doc_id] = _get_or_load_sparse_doc(doc_id)
+            except Exception as error:  # noqa: BLE001
+                logger.warning("[Knowledge] 读取命中片段原文失败 %s: %s", doc_id, error)
+                indexes[doc_id] = None
+        index = indexes[doc_id]
+        if index is None:
+            hit["text"] = ""
+            continue
+        pos = index.local_pos(hit.get("chunkIndex"))
+        hit["text"] = index.get_text(pos) if pos is not None else ""
+    return hits
+
+
 def search_by_vector(
     query_vector: list[float],
     top_k: int = 10,
@@ -791,38 +1786,93 @@ def search_by_vector(
     if not query_vector or len(query_vector) != VECTOR_DIM:
         return []
     ids = _normalize_doc_ids(doc_id, doc_ids)
+    manifest_docs = _read_manifest()
+    active_ids = {str(d.get("id")) for d in manifest_docs if d.get("id")}
+    if not active_ids:
+        return []
+    if ids:
+        # 过滤掉已从清单删除但后台向量清理尚未完成的文档, 避免删后仍被检索到
+        ids = [item for item in ids if item in active_ids]
+        if not ids:
+            return []
     collection = get_collection()
     where = _doc_where(ids)
-    if where is not None:
-        matched = collection.get(where=where, include=[])
-        count = len(matched.get("ids") or [])
-    else:
-        count = collection.count()
-    if count == 0:
-        return []
+    n_results = max(1, int(top_k))
+    # Chroma 只返回元数据/距离; 原文由持久化稀疏索引按需读取 (新入库数据不在 Chroma 存 documents)
+    include = ["metadatas", "distances"]
+    selected_ids: set[str] | None = set(ids) if ids else None
+
+    def collect_hits(result: dict[str, Any]) -> list[dict[str, Any]]:
+        hits: list[dict[str, Any]] = []
+        metadatas = (result.get("metadatas") or [[]])[0] or []
+        distances = (result.get("distances") or [[]])[0] or []
+        for meta, distance in zip(metadatas, distances):
+            meta = meta or {}
+            meta_doc_id = str(meta.get("docId"))
+            if meta_doc_id not in active_ids:
+                continue
+            if selected_ids is not None and meta_doc_id not in selected_ids:
+                continue
+            hits.append({
+                "docId": meta.get("docId"),
+                "docName": meta.get("docName"),
+                "chunkIndex": meta.get("chunkIndex"),
+                "text": "",
+                "distance": round(float(distance), 4),
+                "score": round(1.0 - float(distance), 4),
+            })
+            if len(hits) >= n_results:
+                break
+        return _fill_hit_texts(hits)
+
+    # Chroma 带 where 过滤的 HNSW 查询约 300ms, 不带 where 仅 20ms 左右。
+    # 当所选文档占集合较大比例 (>=25%) 时, 先不带 where 查询并过滤; 若命中不足
+    # 所需条数则倍增 n_results 重试, 数学上仍保证返回所选文档内的精确 top-k;
+    # 仍不足或所选文档占比很小时回退 Chroma 原生 where 查询。
+    if where is not None and selected_ids is not None:
+        try:
+            count_by_id = {
+                str(d.get("id")): int(d.get("chunkCount") or 0)
+                for d in manifest_docs if d.get("id")
+            }
+            if all(doc_id_item in count_by_id for doc_id_item in ids):
+                selected_count = sum(count_by_id[doc_id_item] for doc_id_item in ids)
+                total_chroma = int(collection.count())
+                if selected_count > 0 and total_chroma > 0 and selected_count * 4 >= total_chroma:
+                    expected = min(n_results, selected_count)
+                    if selected_count >= total_chroma:
+                        result = collection.query(
+                            query_embeddings=[query_vector],
+                            n_results=expected,
+                            include=include,
+                        )
+                        return collect_hits(result)
+                    fetch = min(total_chroma, max(expected * 2, expected + 1))
+                    max_fetch = min(total_chroma, max(expected * 8, 512))
+                    while True:
+                        result = collection.query(
+                            query_embeddings=[query_vector],
+                            n_results=fetch,
+                            include=include,
+                        )
+                        hits = collect_hits(result)
+                        if len(hits) >= expected:
+                            return hits
+                        if fetch >= max_fetch or fetch >= total_chroma:
+                            break
+                        fetch = min(total_chroma, max_fetch, fetch * 2)
+        except Exception:  # noqa: BLE001
+            pass
+
     kwargs: dict[str, Any] = {
         "query_embeddings": [query_vector],
-        "n_results": min(max(1, top_k), count),
-        "include": ["documents", "metadatas", "distances"],
+        "n_results": n_results,
+        "include": include,
     }
     if where is not None:
         kwargs["where"] = where
     result = collection.query(**kwargs)
-    hits: list[dict[str, Any]] = []
-    documents = (result.get("documents") or [[]])[0]
-    metadatas = (result.get("metadatas") or [[]])[0]
-    distances = (result.get("distances") or [[]])[0]
-    for text, meta, distance in zip(documents, metadatas, distances):
-        meta = meta or {}
-        hits.append({
-            "docId": meta.get("docId"),
-            "docName": meta.get("docName"),
-            "chunkIndex": meta.get("chunkIndex"),
-            "text": text,
-            "distance": round(float(distance), 4),
-            "score": round(1.0 - float(distance), 4),
-        })
-    return hits
+    return collect_hits(result)
 
 
 # ---------------------------------------------------------------------------
@@ -834,16 +1884,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
 
 def _tokenize_for_bm25(text: str) -> list[str]:
     """中文按二元组切词(不依赖额外分词库), 英文/数字按单词, 适合中英文混合文档的关键词检索"""
-    tokens: list[str] = []
-    for match in _TOKEN_RE.finditer((text or "").lower()):
-        seg = match.group(0)
-        if seg[0].isascii():
-            tokens.append(seg)
-        elif len(seg) == 1:
-            tokens.append(seg)
-        else:
-            tokens.extend(seg[i:i + 2] for i in range(len(seg) - 1))
-    return tokens
+    return knowledge_sparse.tokenize_for_bm25(text)
 
 
 def _normalize_for_match(text: str) -> str:
@@ -859,93 +1900,72 @@ def _keyword_coverage(text: str, keywords: list[str]) -> float:
     return sum(1 for k in kws if k in haystack) / len(kws)
 
 
+def _fetch_all_rows(
+    collection: Any,
+    where: dict[str, Any] | None = None,
+    include: list[str] | None = None,
+    page_size: int = 5000,
+) -> dict[str, list[Any]]:
+    """分页拉取匹配行 (ids/documents/metadatas)。
+
+    Chroma 单次 get 若匹配行数过多 (例如单篇 10MB 文档被切成 9 万+ 片段), 在带上
+    documents/metadatas 时会触发 SQLite 「too many SQL variables」错误, 必须按页拉取。
+    """
+    include = include or ["documents", "metadatas"]
+    merged: dict[str, list[Any]] = {"ids": [], "documents": [], "metadatas": []}
+    offset = 0
+    while True:
+        kwargs: dict[str, Any] = {"include": include, "limit": page_size, "offset": offset}
+        if where is not None:
+            kwargs["where"] = where
+        result = collection.get(**kwargs)
+        ids = result.get("ids") or []
+        if not ids:
+            break
+        merged["ids"].extend(ids)
+        if "documents" in include:
+            merged["documents"].extend(result.get("documents") or [])
+        if "metadatas" in include:
+            merged["metadatas"].extend(result.get("metadatas") or [])
+        offset += len(ids)
+        if len(ids) < page_size:
+            break
+    return merged
+
+
 def _get_sparse_index(
     doc_ids: list[str],
-) -> tuple[list[dict[str, Any]], dict[tuple[Any, Any], int], list[Counter], dict[str, int], float]:
-    """读取指定文档(可为多篇, 空列表表示全部)的片段并构建/复用 BM25 统计 (按索引版本失效)"""
-    ids_sorted = sorted(doc_ids)
+) -> knowledge_sparse.SparseIndexView:
+    """获取指定文档(可为多篇, 空列表表示全部)的稀疏检索视图。
+
+    每篇文档的 BM25 倒排索引在入库时已持久化到磁盘, 重启/入库后首问只需按需加载磁盘文件
+    (10MB 文档约 0.1s), 不再从 Chroma 全量拉取片段和切词 (原 ~8.8s)。
+    """
+    ids_sorted = sorted({str(d).strip() for d in (doc_ids or []) if str(d or "").strip()})
     cache_key = "|".join(ids_sorted) if ids_sorted else "__all__"
-    cached = _sparse_cache.get(cache_key)
-    if cached and cached[0] == _index_generation:
-        return cached[1], cached[2], cached[3], cached[4], cached[5]  # type: ignore[return-value]
+    with _sparse_lock:
+        cached = _sparse_cache.get(cache_key)
+        if cached and cached[0] == _index_generation:
+            return cached[1]
 
-    collection = get_collection()
-    kwargs: dict[str, Any] = {"include": ["documents", "metadatas"]}
-    where = _doc_where(ids_sorted)
-    if where is not None:
-        kwargs["where"] = where
-    result = collection.get(**kwargs)
-    ids = result.get("ids") or []
-    documents = result.get("documents") or []
-    metadatas = result.get("metadatas") or []
-    corpus: list[dict[str, Any]] = []
-    for item_id, text, meta in zip(ids, documents, metadatas):
-        meta = meta or {}
+    target_ids = ids_sorted
+    if not target_ids:
+        # 全部文档: 按 docId 升序, 与旧实现 (docId, chunkIndex) 的 corpus 排序一致
+        docs = _read_manifest()
+        target_ids = sorted({str(d.get("id")) for d in docs if d.get("id")})
+    loaded: list[knowledge_sparse.SparseDocIndex] = []
+    for doc_id in target_ids:
         try:
-            chunk_index = int(meta.get("chunkIndex") or 0)
-        except (TypeError, ValueError):
-            chunk_index = 0
-        corpus.append({
-            "id": item_id,
-            "docId": meta.get("docId"),
-            "docName": meta.get("docName"),
-            "chunkIndex": chunk_index,
-            "text": text or "",
-        })
-    corpus.sort(key=lambda d: (str(d.get("docId") or ""), int(d.get("chunkIndex") or 0)))
-
-    key_to_idx: dict[tuple[Any, Any], int] = {}
-    token_counts: list[Counter] = []
-    df: Counter = Counter()
-    total_len = 0
-    for idx, item in enumerate(corpus):
-        key_to_idx[(item.get("docId"), item.get("chunkIndex"))] = idx
-        tokens = _tokenize_for_bm25(item.get("text") or "")
-        counts = Counter(tokens)
-        token_counts.append(counts)
-        df.update(counts.keys())
-        total_len += len(tokens)
-    avgdl = (total_len / len(corpus)) if corpus else 0.0
-    df_dict = dict(df)
-
-    # 缓存结构: (索引版本, corpus, 位置映射, 词频, 文档频率, 平均长度)
-    _sparse_cache[cache_key] = (
-        _index_generation,
-        corpus,
-        key_to_idx,  # type: ignore[assignment]
-        token_counts,
-        df_dict,  # type: ignore[assignment]
-        avgdl,
-    )
-    return corpus, key_to_idx, token_counts, df_dict, avgdl
-
-
-def _bm25_scores(
-    query: str,
-    token_counts: list[Counter],
-    df: dict[str, int],
-    avgdl: float,
-) -> list[float]:
-    query_counts = Counter(_tokenize_for_bm25(query))
-    if not query_counts or not token_counts:
-        return [0.0] * len(token_counts)
-    total_docs = len(token_counts)
-    k1 = 1.5
-    b = 0.75
-    scores: list[float] = []
-    for counts in token_counts:
-        dl = sum(counts.values())
-        score = 0.0
-        for term, qtf in query_counts.items():
-            freq = counts.get(term, 0)
-            if not freq:
-                continue
-            doc_freq = df.get(term, 0)
-            idf = math.log(1.0 + (total_docs - doc_freq + 0.5) / (doc_freq + 0.5))
-            denom = freq + k1 * (1.0 - b + b * (dl / avgdl if avgdl else 0.0))
-            score += qtf * idf * (freq * (k1 + 1.0) / denom)
-        scores.append(score)
-    return scores
+            doc = _get_or_load_sparse_doc(doc_id)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("[Knowledge] 加载稀疏索引失败 %s: %s", doc_id, error)
+            doc = None
+        if doc is not None:
+            loaded.append(doc)
+    view = knowledge_sparse.SparseIndexView(loaded)
+    with _sparse_lock:
+        _sparse_cache[cache_key] = (_index_generation, view)
+    return view
 
 
 def hybrid_search(
@@ -968,16 +1988,23 @@ def hybrid_search(
     ids = _normalize_doc_ids(doc_id, doc_ids)
     vector = query_vector if query_vector and len(query_vector) == VECTOR_DIM else get_embeddings().embed_query(query)
 
+    import numpy as np
+
     candidate_pool = max(top_k * 2, 24)
     dense_hits = search_by_vector(vector, top_k=candidate_pool, doc_ids=ids)
-    corpus, key_to_idx, token_counts, df, avgdl = _get_sparse_index(ids)
-    if not corpus:
+    view = _get_sparse_index(ids)
+    if view.total_chunks == 0:
         return dense_hits[:top_k]
 
     sparse_query = f"{query} {' '.join(kws)}".strip()
-    bm25_all = _bm25_scores(sparse_query, token_counts, df, avgdl)
-    sparse_top = sorted(range(len(bm25_all)), key=lambda i: bm25_all[i], reverse=True)[:candidate_pool]
-    max_bm25 = max((bm25_all[i] for i in sparse_top), default=0.0)
+    query_counts = Counter(_tokenize_for_bm25(sparse_query))
+    bm25_all = view.bm25_scores(query_counts)
+    if bm25_all.size:
+        # 与旧实现 sorted(range(n), key=score, reverse=True) 等价: 分数降序, 同分按位置升序
+        sparse_top = np.argsort(-bm25_all, kind="stable")[:candidate_pool].tolist()
+    else:
+        sparse_top = []
+    max_bm25 = max((float(bm25_all[i]) for i in sparse_top), default=0.0)
 
     dense_map: dict[tuple[Any, Any], float] = {}
     for hit in dense_hits:
@@ -992,7 +2019,9 @@ def hybrid_search(
             seen.add(key)
             candidate_keys.append(key)
     for idx in sparse_top:
-        item = corpus[idx]
+        item = view.get_item(int(idx))
+        if item is None:
+            continue
         key = (item.get("docId"), item.get("chunkIndex"))
         if key not in seen:
             seen.add(key)
@@ -1000,10 +2029,12 @@ def hybrid_search(
 
     ranked: list[dict[str, Any]] = []
     for key in candidate_keys:
-        idx = key_to_idx.get(key)
+        idx = view.locate_key(key[0], key[1])
         if idx is None:
             continue
-        item = corpus[idx]
+        item = view.get_item(idx)
+        if item is None:
+            continue
         text = str(item.get("text") or "")
         dense_score = max(0.0, min(1.0, float(dense_map.get(key, 0.0))))
         bm25_score = float(bm25_all[idx]) if idx < len(bm25_all) else 0.0
