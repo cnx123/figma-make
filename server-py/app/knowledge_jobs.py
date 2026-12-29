@@ -138,7 +138,12 @@ def _apply_progress(job_id: str, payload: dict[str, Any]) -> None:
             engine = record.get("embedEngine")
             if total > 0:
                 record["progress"] = min(94, 4 + int(90 * embedded / total))
-                label = "正在通过本地 GPU Worker 向量化并写入向量库" if engine == "gpu-worker" else "正在向量化并写入向量库"
+                if engine == "gpu-worker-local-index":
+                    label = "正在通过本地 GPU Worker 构建并同步向量索引"
+                elif engine == "gpu-worker":
+                    label = "正在通过本地 GPU Worker 向量化并写入向量库"
+                else:
+                    label = "正在向量化并写入向量库"
                 record["message"] = f"{label} {embedded:,} / {total:,} 片段"
             else:
                 record["progress"] = max(int(record.get("progress") or 0), 4)

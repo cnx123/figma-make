@@ -32,6 +32,8 @@ WORKER_WINDOW_SIZE = max(256, min(8192, int(os.getenv("KNOWLEDGE_WORKER_WINDOW_S
 WORKER_LEASE_SECONDS = max(15.0, float(os.getenv("KNOWLEDGE_WORKER_LEASE_SECONDS", "120")))
 WORKER_TASK_TIMEOUT = max(30.0, float(os.getenv("KNOWLEDGE_WORKER_TASK_TIMEOUT", "240")))
 WORKER_ONLINE_GRACE = max(5.0, float(os.getenv("KNOWLEDGE_WORKER_ONLINE_GRACE", "30")))
+# 紧凑索引模式: Worker 回传 int8 量化向量 + 每行归一化因子, 线上不再写 Chroma HNSW
+COMPACT_INDEX_ENABLED = (os.getenv("KNOWLEDGE_COMPACT_INDEX", "1").strip().lower() in ("1", "true", "yes", "on"))
 
 _cond = threading.Condition(threading.RLock())
 _tasks: dict[str, dict[str, Any]] = {}
@@ -42,6 +44,10 @@ _worker_info: dict[str, Any] = {}
 
 def enabled() -> bool:
     return WORKER_ENABLED
+
+
+def compact_index_enabled() -> bool:
+    return COMPACT_INDEX_ENABLED
 
 
 def verify_token(supplied: str | None) -> bool:
@@ -79,6 +85,7 @@ def worker_status() -> dict[str, Any]:
             "model": _worker_info.get("model"),
             "pendingTasks": pending,
             "windowSize": WORKER_WINDOW_SIZE,
+            "compactIndex": bool(COMPACT_INDEX_ENABLED),
         }
 
 
@@ -96,8 +103,17 @@ def ensure_available() -> None:
         )
 
 
-def create_session(doc_id: str, doc_name: str, chunks: list[str], dim: int) -> "RemoteEmbedSession":
+def create_session(
+    doc_id: str,
+    doc_name: str,
+    chunks: list[str],
+    dim: int,
+    encoding: str | None = None,
+) -> "RemoteEmbedSession":
     session_id = f"emb-{uuid.uuid4().hex[:10]}"
+    encoding = encoding or ("int8" if COMPACT_INDEX_ENABLED else "float16")
+    if encoding not in ("float16", "int8"):
+        raise ValueError(f"不支持的向量回传编码: {encoding}")
     window_size = WORKER_WINDOW_SIZE
     total = len(chunks)
     total_windows = max(1, (total + window_size - 1) // window_size)
@@ -118,7 +134,7 @@ def create_session(doc_id: str, doc_name: str, chunks: list[str], dim: int) -> "
                 "count": len(texts),
                 "totalChunks": total,
                 "dim": int(dim),
-                "encoding": "float16",
+                "encoding": encoding,
                 "texts": texts,
                 "status": "pending",
                 "leaseUntil": 0.0,
@@ -131,8 +147,8 @@ def create_session(doc_id: str, doc_name: str, chunks: list[str], dim: int) -> "
             task_ids.append(task_id)
         _sessions[session_id] = task_ids
     logger.info(
-        "[Knowledge] 创建 GPU Worker 向量化会话: session=%s doc=%s 片段=%d 窗口=%d (每窗 %d)",
-        session_id, doc_id, total, total_windows, window_size,
+        "[Knowledge] 创建 GPU Worker 向量化会话: session=%s doc=%s 片段=%d 窗口=%d (每窗 %d) 编码=%s",
+        session_id, doc_id, total, total_windows, window_size, encoding,
     )
     return RemoteEmbedSession(session_id, task_ids, total)
 
@@ -182,21 +198,44 @@ def submit_result(task_id: str, raw: bytes) -> dict[str, Any]:
             return {"ok": True, "duplicate": True}
         count = int(task["count"])
         dim = int(task["dim"])
-        expected = count * dim * 2
-        if len(raw) != expected:
-            message = f"向量字节数异常: 期望 {expected} (float16), 实际 {len(raw)}"
-            _mark_failed_locked(task, message)
-            return {"ok": False, "error": message}
-        try:
-            vectors = np.frombuffer(raw, dtype="<f2").reshape(count, dim).astype(np.float32)
-        except Exception as error:  # noqa: BLE001
-            message = f"向量解析失败: {error}"
-            _mark_failed_locked(task, message)
-            return {"ok": False, "error": message}
-        if not np.isfinite(vectors).all():
-            _mark_failed_locked(task, "向量包含 NaN/Inf")
-            return {"ok": False, "error": "向量包含 NaN/Inf"}
-        task["result"] = np.ascontiguousarray(vectors, dtype=np.float32)
+        encoding = str(task.get("encoding") or "float16")
+        if encoding == "int8":
+            expected = count * dim + count * 4
+            if len(raw) != expected:
+                message = f"向量字节数异常: 期望 {expected} (int8+归一化因子), 实际 {len(raw)}"
+                _mark_failed_locked(task, message)
+                return {"ok": False, "error": message}
+            try:
+                codes = np.frombuffer(raw, dtype=np.int8, count=count * dim).reshape(count, dim).copy()
+                inv_norms = np.frombuffer(raw, dtype="<f4", offset=count * dim, count=count).astype(np.float32).copy()
+            except Exception as error:  # noqa: BLE001
+                message = f"向量解析失败: {error}"
+                _mark_failed_locked(task, message)
+                return {"ok": False, "error": message}
+            if not np.isfinite(inv_norms).all() or (inv_norms < 0).any():
+                _mark_failed_locked(task, "向量归一化因子非法")
+                return {"ok": False, "error": "向量归一化因子非法"}
+            task["result"] = {
+                "encoding": "int8",
+                "codes": np.ascontiguousarray(codes, dtype=np.int8),
+                "invNorms": np.ascontiguousarray(inv_norms, dtype=np.float32),
+            }
+        else:
+            expected = count * dim * 2
+            if len(raw) != expected:
+                message = f"向量字节数异常: 期望 {expected} (float16), 实际 {len(raw)}"
+                _mark_failed_locked(task, message)
+                return {"ok": False, "error": message}
+            try:
+                vectors = np.frombuffer(raw, dtype="<f2").reshape(count, dim).astype(np.float32)
+            except Exception as error:  # noqa: BLE001
+                message = f"向量解析失败: {error}"
+                _mark_failed_locked(task, message)
+                return {"ok": False, "error": message}
+            if not np.isfinite(vectors).all():
+                _mark_failed_locked(task, "向量包含 NaN/Inf")
+                return {"ok": False, "error": "向量包含 NaN/Inf"}
+            task["result"] = np.ascontiguousarray(vectors, dtype=np.float32)
         task["status"] = "done"
         task["texts"] = None
         task["finishedAt"] = time.time()

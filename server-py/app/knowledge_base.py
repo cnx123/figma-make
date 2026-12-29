@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 from langchain_core.embeddings import Embeddings
 
-from . import knowledge_sparse, knowledge_worker
+from . import knowledge_compact, knowledge_sparse, knowledge_worker
 
 logger = logging.getLogger("server.knowledge")
 
@@ -122,6 +122,18 @@ def chroma_dir() -> Path:
     d = data_dir() / "chroma"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def compact_dir() -> Path:
+    """紧凑向量索引目录 (每篇本地 GPU Worker 入库的新文档一个子目录)"""
+    d = data_dir() / "compact"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _use_compact_index() -> bool:
+    """是否由本地 GPU Worker 构建紧凑向量索引并同步, 取代 ECS 上 Chroma HNSW 写库"""
+    return bool(knowledge_worker.enabled() and knowledge_worker.compact_index_enabled() and knowledge_compact.enabled())
 
 
 def sparse_dir() -> Path:
@@ -997,6 +1009,24 @@ def _dir_size_bytes(path: Path) -> int:
 
 def _build_sparse_from_collection(doc_id: str) -> "knowledge_sparse.SparseDocIndex | None":
     """从 Chroma 拉取单篇文档全部片段并构建持久化稀疏索引 (旧数据首次升级/文件缺失时兜底)"""
+    manifest_doc = next((d for d in _read_manifest() if d.get("id") == doc_id), None)
+    if manifest_doc is not None and manifest_doc.get("vectorStore") == "compact-int8":
+        # 紧凑索引文档不在 Chroma 中, 稀疏索引缺失时直接从保存的原始 docx 重新切分补建
+        stored_path = files_dir() / f"{doc_id}.docx"
+        if not stored_path.exists():
+            return None
+        doc_name = str(manifest_doc.get("name") or doc_id)
+        _char_count, chunks = prepare_docx_chunks(stored_path)
+        if not chunks:
+            return None
+        knowledge_sparse.build_sparse_artifacts(
+            sparse_dir(),
+            doc_id,
+            doc_name,
+            list(range(len(chunks))),
+            chunks,
+        )
+        return knowledge_sparse.SparseDocIndex.load(sparse_dir() / doc_id)
     collection = get_collection()
     result = _fetch_all_rows(collection, where={"docId": doc_id}, include=["documents", "metadatas"])
     ids = result.get("ids") or []
@@ -1213,6 +1243,16 @@ def warmup_runtime() -> dict[str, Any]:
         result["chromaLoadSeconds"] = round(time.perf_counter() - t_chroma, 3)
     except Exception as error:  # noqa: BLE001
         logger.warning("[Knowledge] 启动预热向量库失败 (忽略): %s", error)
+    # 预热紧凑向量索引 (本地 GPU Worker 入库的新文档), 避免重启后首问再加载矩阵
+    compact_docs = [d for d in docs if d.get("vectorStore") == "compact-int8"]
+    if compact_docs:
+        try:
+            t_compact = time.perf_counter()
+            info = knowledge_compact.preload_docs(compact_dir(), compact_docs)
+            result["compactDocs"] = int(info.get("documents") or 0)
+            result["compactLoadSeconds"] = round(time.perf_counter() - t_compact, 3)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("[Knowledge] 启动预热紧凑向量索引失败 (忽略): %s", error)
     result["seconds"] = round(time.perf_counter() - t0, 3)
     return result
 
@@ -1361,6 +1401,83 @@ def _stream_embed_and_add(
     return int(state["dim"])
 
 
+def _stream_embed_and_compact_index(
+    doc_id: str,
+    name: str,
+    chunks: list[str],
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """本地 GPU Worker 量化构建 + 流式同步紧凑向量索引, 不在 ECS 上构建 Chroma HNSW。
+
+    Worker 每个窗口回传 int8 量化向量 (2.1MB/4096 条) + 每行归一化因子, 比 float16 减半;
+    线上只做顺序追加写文件 (约 115MB/22.5 万条), 不再发生 641s 的 Chroma add 写库。
+    """
+    total = len(chunks)
+    knowledge_worker.ensure_available()
+    engine = "gpu-worker-local-index"
+    state: dict[str, Any] = {"embedded": 0, "stored": 0}
+    writer = knowledge_compact.CompactWriter(compact_dir(), doc_id, name, total, VECTOR_DIM)
+
+    def report() -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb({
+                "status": "embedding",
+                "embeddedChunks": state["embedded"],
+                "storedChunks": state["stored"],
+                "totalChunks": total,
+                "embedEngine": engine,
+            })
+        except Exception as error:  # noqa: BLE001
+            logger.debug("[Knowledge] 进度回调异常: %s", error)
+
+    t_pipeline_start = time.perf_counter()
+    session = None
+    try:
+        session = knowledge_worker.create_session(doc_id, name, chunks, VECTOR_DIM, encoding="int8")
+        report()
+
+        def on_embedded(done: int) -> None:
+            state["embedded"] = max(int(state["embedded"]), int(done))
+
+        for start, payload in session.iter_windows(progress_cb=on_embedded):
+            if not isinstance(payload, dict) or payload.get("encoding") != "int8":
+                raise RuntimeError("GPU Worker 未按紧凑索引编码回传向量")
+            codes = payload.get("codes")
+            inv_norms = payload.get("invNorms")
+            if codes is None or inv_norms is None:
+                raise RuntimeError("GPU Worker 回传向量数据不完整")
+            count = int(codes.shape[0])
+            state["embedded"] = max(int(state["embedded"]), int(start) + count)
+            writer.append(int(start), codes, inv_norms)
+            state["stored"] += count
+            report()
+        writer.finish()
+    except Exception:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        writer.abort()
+        raise
+
+    total_seconds = time.perf_counter() - t_pipeline_start
+    write_seconds = float(writer.write_seconds)
+    embed_seconds = max(0.0, total_seconds - write_seconds)
+    if total:
+        logger.info(
+            "[Knowledge] 本地索引同步完成: %d 片段 (已写索引 %d) | 设备=%s | GPU向量化+回传 %.1fs + 写紧凑索引 %.1fs = %.1fs (等效 %.1f 片段/s)",
+            total, int(state["stored"]), engine,
+            embed_seconds, write_seconds, total_seconds, total / max(total_seconds, 1e-6),
+        )
+    return VECTOR_DIM, {
+        "writeSeconds": round(write_seconds, 3),
+        "totalSeconds": round(total_seconds, 3),
+    }
+
+
 _content_hash_cache: dict[str, tuple[int, int, str]] = {}
 
 
@@ -1436,7 +1553,9 @@ def add_document(
         if knowledge_worker.enabled():
             knowledge_worker.ensure_available()
         stored_path.write_bytes(content)
+        use_compact = _use_compact_index()
         coll = None
+        compact_stats: dict[str, Any] | None = None
         sparse_thread: threading.Thread | None = None
         sparse_cancel: threading.Event | None = None
         sparse_result: dict[str, Any] = {}
@@ -1459,10 +1578,13 @@ def add_document(
                 "storedChunks": 0,
             })
 
-            # 解析完成后立即在后台构建稀疏索引 (与 5~6 分钟的向量化并行), 入库完成时即可直接加载
+            # 解析完成后立即在后台构建稀疏索引 (与 GPU 向量化/索引同步并行), 入库完成时即可直接加载
             sparse_thread, sparse_cancel, sparse_result = _start_sparse_build(doc_id, name, chunks)
-            coll = get_collection()
-            vector_dim = _stream_embed_and_add(coll, doc_id, name, chunks, progress_cb)
+            if use_compact:
+                vector_dim, compact_stats = _stream_embed_and_compact_index(doc_id, name, chunks, progress_cb)
+            else:
+                coll = get_collection()
+                vector_dim = _stream_embed_and_add(coll, doc_id, name, chunks, progress_cb)
         except Exception:
             if sparse_cancel is not None:
                 sparse_cancel.set()
@@ -1470,6 +1592,8 @@ def add_document(
                 sparse_thread.join(timeout=1.5)
             stored_path.unlink(missing_ok=True)
             _remove_sparse_dir(doc_id)
+            if use_compact:
+                knowledge_compact.remove_doc(compact_dir(), doc_id)
             if coll is not None:
                 try:
                     coll.delete(where={"docId": doc_id})
@@ -1494,6 +1618,7 @@ def add_document(
             "chunkOverlap": CHUNK_OVERLAP,
             "embeddingModel": EMBEDDING_MODEL_NAME,
             "vectorDim": vector_dim or VECTOR_DIM,
+            "vectorStore": "compact-int8" if use_compact else "chroma",
             "createdAt": now,
             "updatedAt": now,
         }
@@ -1514,9 +1639,14 @@ def add_document(
         if sparse_meta is None:
             logger.warning("[Knowledge] 稀疏索引未就绪, 将回退从向量库补建: %s", doc_id)
         prewarm = _prewarm_sparse_docs([doc_id])
+        compact_preload = {"seconds": 0.0}
+        if use_compact:
+            compact_preload = knowledge_compact.preload_docs(compact_dir(), [doc])
         logger.info(
-            "[Knowledge] 入库完成: id=%s name=%s chunks=%d | 稀疏索引预热 %.2fs",
-            doc_id, name, len(chunks), float(prewarm.get("seconds") or 0.0),
+            "[Knowledge] 入库完成: id=%s name=%s chunks=%d vectorStore=%s | 稀疏索引预热 %.2fs | 紧凑索引预热 %.2fs",
+            doc_id, name, len(chunks), doc.get("vectorStore"),
+            float(prewarm.get("seconds") or 0.0),
+            float(compact_preload.get("seconds") or 0.0),
         )
         return doc
 
@@ -1538,6 +1668,11 @@ def cleanup_orphans() -> dict[str, Any]:
         removed.append(doc_id)
     # 清理稀疏索引目录: 未在清单中的孤儿目录, 以及上次异常退出遗留的临时构建目录
     _remove_sparse_orphans(known)
+    # 清理紧凑向量索引目录: 未在清单中的孤儿目录, 以及异常退出遗留的 .tmp-/.old- 目录
+    try:
+        knowledge_compact.cleanup_orphans(compact_dir(), known)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Knowledge] 清理孤儿紧凑索引失败 (忽略): %s", error)
     if removed:
         logger.info("[Knowledge] 已清理未完成入库的残留文件: %s", removed)
     return {"removed": removed}
@@ -1571,6 +1706,7 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
     global _index_generation
     if not valid_doc_id(doc_id):
         raise ValueError("非法的文档 ID")
+    cleanup_legacy: tuple[str, int, str] | None = None
     with _write_lock:
         if knowledge_worker.enabled():
             knowledge_worker.ensure_available()
@@ -1578,20 +1714,29 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
         doc = next((d for d in docs if d.get("id") == doc_id), None)
         if doc is None:
             raise ValueError("文档不存在")
+        doc_name = str(doc.get("name") or doc_id)
         stored_path = files_dir() / f"{doc_id}.docx"
         if not stored_path.exists():
             raise ValueError("原始 Word 文件不存在, 无法重建索引")
         char_count, chunks = prepare_docx_chunks(stored_path)
         if not chunks:
             raise ValueError("文档内容过短，无法切分出有效片段")
-        # 重建前先释放旧的内存稀疏索引 (避免 Windows 下旧目录文件句柄占用导致原子替换失败)
+        # 重建前先释放旧的内存稀疏索引/紧凑索引 (避免 Windows/句柄占用导致原子替换失败)
         _evict_sparse_doc(doc_id)
-        sparse_thread, sparse_cancel, sparse_result = _start_sparse_build(doc_id, str(doc.get("name") or doc_id), chunks)
+        use_compact = _use_compact_index()
+        was_compact = doc.get("vectorStore") == "compact-int8"
+        if use_compact:
+            knowledge_compact.evict(doc_id)
+        sparse_thread, sparse_cancel, sparse_result = _start_sparse_build(doc_id, doc_name, chunks)
         try:
-            coll = get_collection()
-            coll.delete(where={"docId": doc_id})
-            # 复用异步入库同一套流式链路: DirectML GPU 向量化 + 分批同步写库
-            vector_dim = _stream_embed_and_add(coll, doc_id, str(doc.get("name") or doc_id), chunks)
+            if use_compact:
+                vector_dim, _compact_stats = _stream_embed_and_compact_index(doc_id, doc_name, chunks)
+            else:
+                coll = get_collection()
+                coll.delete(where={"docId": doc_id})
+                knowledge_compact.remove_doc(compact_dir(), doc_id)
+                # 复用异步入库同一套流式链路: DirectML GPU 向量化 + 分批同步写库
+                vector_dim = _stream_embed_and_add(coll, doc_id, doc_name, chunks)
             now = _now_ms()
             updated = {
                 **doc,
@@ -1601,6 +1746,7 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
                 "chunkOverlap": CHUNK_OVERLAP,
                 "embeddingModel": EMBEDDING_MODEL_NAME,
                 "vectorDim": vector_dim or VECTOR_DIM,
+                "vectorStore": "compact-int8" if use_compact else "chroma",
                 "updatedAt": now,
             }
             _write_manifest([updated if d.get("id") == doc_id else d for d in docs])
@@ -1612,18 +1758,27 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
         _index_generation += 1
         _sparse_cache.clear()
         if sparse_meta is None:
-            # 新稀疏索引未生成时, 删掉旧文件避免与新片段错配, 首次提问会回退从向量库补建
+            # 新稀疏索引未生成时, 删掉旧文件避免与新片段错配, 首次提问会回退从向量库/原始文档补建
             _remove_sparse_dir(doc_id)
-            logger.warning("[Knowledge] 重建时稀疏索引未就绪, 将回退从向量库补建: %s", doc_id)
+            logger.warning("[Knowledge] 重建时稀疏索引未就绪, 将回退补建: %s", doc_id)
         prewarm = _prewarm_sparse_docs([doc_id])
+        compact_preload = {"seconds": 0.0}
+        if use_compact:
+            compact_preload = knowledge_compact.preload_docs(compact_dir(), [updated])
+            if not was_compact:
+                cleanup_legacy = (doc_id, int(doc.get("chunkCount") or 0), doc_name)
         logger.info(
-            "[Knowledge] 重建索引完成: id=%s name=%s chunks=%d | 稀疏索引预热 %.2fs",
+            "[Knowledge] 重建索引完成: id=%s name=%s chunks=%d vectorStore=%s | 稀疏索引预热 %.2fs | 紧凑索引预热 %.2fs",
             doc_id,
-            doc.get("name"),
+            doc_name,
             len(chunks),
+            updated.get("vectorStore"),
             float(prewarm.get("seconds") or 0.0),
+            float(compact_preload.get("seconds") or 0.0),
         )
-        return updated
+    if cleanup_legacy is not None:
+        _get_maintenance_executor().submit(_delayed_cleanup_deleted_doc_vectors, *cleanup_legacy)
+    return updated
 
 
 def reindex_all_documents() -> dict[str, Any]:
@@ -1722,17 +1877,24 @@ def delete_document(doc_id: str, wait: bool = True) -> bool:
         if doc is None:
             return False
         removed_chunks = int(doc.get("chunkCount") or 0)
+        is_compact = doc.get("vectorStore") == "compact-int8"
         remaining_docs = [d for d in docs if d.get("id") != doc_id]
         (files_dir() / f"{doc_id}.docx").unlink(missing_ok=True)
         _write_manifest(remaining_docs)
         _index_generation += 1
         _evict_sparse_doc(doc_id)
         _remove_sparse_dir(doc_id)
+        if is_compact:
+            # 紧凑索引直接删目录并清缓存, 无需 Chroma 批量删除/重建, 删除耗时从秒级降到毫秒级
+            knowledge_compact.remove_doc(compact_dir(), doc_id)
         doc_name = str(doc.get("name") or "")
         logger.info(
-            "[Knowledge] 已删除文档: id=%s name=%s chunks=%s 向量清理=%s",
-            doc_id, doc_name, removed_chunks, "同步" if wait else "后台",
+            "[Knowledge] 已删除文档: id=%s name=%s chunks=%s vectorStore=%s 向量清理=%s",
+            doc_id, doc_name, removed_chunks, "compact-int8" if is_compact else "chroma",
+            "无需清理" if is_compact else ("同步" if wait else "后台"),
         )
+    if is_compact:
+        return True
     if wait:
         _cleanup_deleted_doc_vectors(doc_id, removed_chunks, doc_name)
     else:
@@ -1794,31 +1956,20 @@ def _fill_hit_texts(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return hits
 
 
-def search_by_vector(
+def _search_legacy_by_vector(
     query_vector: list[float],
-    top_k: int = 10,
-    doc_id: str | None = None,
-    doc_ids: list[str] | None = None,
+    n_results: int,
+    legacy_selected_ids: list[str],
+    legacy_active_ids: set[str],
+    docs_by_id: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """用已生成的查询向量在 Chroma 中检索; 可限定一篇或多篇文档"""
-    if not query_vector or len(query_vector) != VECTOR_DIM:
+    """在原有 Chroma 全局集合中检索旧文档 (返回未填充原文的命中, 由上层统一合并填充)"""
+    if not legacy_selected_ids:
         return []
-    ids = _normalize_doc_ids(doc_id, doc_ids)
-    manifest_docs = _read_manifest()
-    active_ids = {str(d.get("id")) for d in manifest_docs if d.get("id")}
-    if not active_ids:
-        return []
-    if ids:
-        # 过滤掉已从清单删除但后台向量清理尚未完成的文档, 避免删后仍被检索到
-        ids = [item for item in ids if item in active_ids]
-        if not ids:
-            return []
     collection = get_collection()
-    where = _doc_where(ids)
-    n_results = max(1, int(top_k))
-    # Chroma 只返回元数据/距离; 原文由持久化稀疏索引按需读取 (新入库数据不在 Chroma 存 documents)
     include = ["metadatas", "distances"]
-    selected_ids: set[str] | None = set(ids) if ids else None
+    selected_ids = set(legacy_selected_ids)
+    active_ids = set(legacy_active_ids)
 
     def collect_hits(result: dict[str, Any]) -> list[dict[str, Any]]:
         hits: list[dict[str, Any]] = []
@@ -1829,7 +1980,7 @@ def search_by_vector(
             meta_doc_id = str(meta.get("docId"))
             if meta_doc_id not in active_ids:
                 continue
-            if selected_ids is not None and meta_doc_id not in selected_ids:
+            if meta_doc_id not in selected_ids:
                 continue
             hits.append({
                 "docId": meta.get("docId"),
@@ -1841,56 +1992,111 @@ def search_by_vector(
             })
             if len(hits) >= n_results:
                 break
-        return _fill_hit_texts(hits)
+        return hits
 
-    # Chroma 带 where 过滤的 HNSW 查询约 300ms, 不带 where 仅 20ms 左右。
-    # 当所选文档占集合较大比例 (>=25%) 时, 先不带 where 查询并过滤; 若命中不足
-    # 所需条数则倍增 n_results 重试, 数学上仍保证返回所选文档内的精确 top-k;
-    # 仍不足或所选文档占比很小时回退 Chroma 原生 where 查询。
-    if where is not None and selected_ids is not None:
-        try:
-            count_by_id = {
-                str(d.get("id")): int(d.get("chunkCount") or 0)
-                for d in manifest_docs if d.get("id")
-            }
-            if all(doc_id_item in count_by_id for doc_id_item in ids):
-                selected_count = sum(count_by_id[doc_id_item] for doc_id_item in ids)
-                total_chroma = int(collection.count())
-                if selected_count > 0 and total_chroma > 0 and selected_count * 4 >= total_chroma:
-                    expected = min(n_results, selected_count)
-                    if selected_count >= total_chroma:
-                        result = collection.query(
-                            query_embeddings=[query_vector],
-                            n_results=expected,
-                            include=include,
-                        )
-                        return collect_hits(result)
-                    fetch = min(total_chroma, max(expected * 2, expected + 1))
-                    max_fetch = min(total_chroma, max(expected * 8, 512))
-                    while True:
-                        result = collection.query(
-                            query_embeddings=[query_vector],
-                            n_results=fetch,
-                            include=include,
-                        )
-                        hits = collect_hits(result)
-                        if len(hits) >= expected:
-                            return hits
-                        if fetch >= max_fetch or fetch >= total_chroma:
-                            break
-                        fetch = min(total_chroma, max_fetch, fetch * 2)
-        except Exception:  # noqa: BLE001
-            pass
+    total_chroma = int(collection.count())
+    if total_chroma <= 0:
+        return []
+    selected_count = sum(
+        int(docs_by_id[item].get("chunkCount") or 0)
+        for item in legacy_selected_ids
+        if item in docs_by_id
+    )
+    if selected_count <= 0:
+        return []
+    expected = min(n_results, selected_count)
+    # 所选旧文档就是 Chroma 中全部活跃数据时直接无 where 查询 (快约 15 倍);
+    # 若 Chroma 存在待后台清理的删除残留, selected_count < total_chroma, 不能走这个捷径。
+    if selected_count >= total_chroma:
+        result = collection.query(
+            query_embeddings=[query_vector],
+            n_results=min(total_chroma, expected),
+            include=include,
+        )
+        return collect_hits(result)
+    # 所选旧文档占 Chroma 较大比例 (>=25%) 时, 先不带 where 查询并过滤; 命中不足再倍增重试
+    if selected_count * 4 >= total_chroma:
+        fetch = min(total_chroma, max(expected * 2, expected + 1))
+        max_fetch = min(total_chroma, max(expected * 8, 512))
+        while True:
+            result = collection.query(
+                query_embeddings=[query_vector],
+                n_results=fetch,
+                include=include,
+            )
+            hits = collect_hits(result)
+            if len(hits) >= expected:
+                return hits
+            if fetch >= max_fetch or fetch >= total_chroma:
+                break
+            fetch = min(total_chroma, max_fetch, fetch * 2)
 
-    kwargs: dict[str, Any] = {
-        "query_embeddings": [query_vector],
-        "n_results": n_results,
-        "include": include,
-    }
-    if where is not None:
-        kwargs["where"] = where
-    result = collection.query(**kwargs)
+    # 回退 Chroma 原生 where 查询 (只在旧文档集合内搜索)
+    result = collection.query(
+        query_embeddings=[query_vector],
+        n_results=min(total_chroma, max(expected, 1)),
+        include=include,
+        where=_doc_where(legacy_selected_ids),
+    )
     return collect_hits(result)
+
+
+def search_by_vector(
+    query_vector: list[float],
+    top_k: int = 10,
+    doc_id: str | None = None,
+    doc_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """按向量检索: 旧文档走 Chroma, 新文档走本地 Worker 构建的紧凑索引, 合并后返回 top-k"""
+    if not query_vector or len(query_vector) != VECTOR_DIM:
+        return []
+    ids = _normalize_doc_ids(doc_id, doc_ids)
+    manifest_docs = _read_manifest()
+    docs_by_id = {str(d.get("id")): d for d in manifest_docs if d.get("id")}
+    if not docs_by_id:
+        return []
+    if ids:
+        # 过滤掉已从清单删除但后台向量清理尚未完成的文档, 避免删后仍被检索到
+        ids = [item for item in ids if item in docs_by_id]
+        if not ids:
+            return []
+    selected_doc_ids = ids if ids else list(docs_by_id.keys())
+    legacy_ids = [
+        item for item in selected_doc_ids
+        if docs_by_id[item].get("vectorStore", "chroma") != "compact-int8"
+    ]
+    compact_docs = [
+        docs_by_id[item] for item in selected_doc_ids
+        if docs_by_id[item].get("vectorStore") == "compact-int8"
+    ]
+    legacy_active_ids = {
+        item for item, doc in docs_by_id.items()
+        if doc.get("vectorStore", "chroma") != "compact-int8"
+    }
+    n_results = max(1, int(top_k))
+    hits: list[dict[str, Any]] = []
+    if legacy_ids:
+        hits.extend(_search_legacy_by_vector(query_vector, n_results, legacy_ids, legacy_active_ids, docs_by_id))
+    if compact_docs:
+        hits.extend(knowledge_compact.search_docs(compact_dir(), compact_docs, list(query_vector), n_results))
+    if not hits:
+        return []
+    merged: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for hit in hits:
+        key = (hit.get("docId"), hit.get("chunkIndex"))
+        previous = merged.get(key)
+        if previous is None or float(hit.get("score") or 0.0) > float(previous.get("score") or 0.0):
+            merged[key] = hit
+    ordered = sorted(
+        merged.values(),
+        key=lambda item: (
+            -float(item.get("score") or 0.0),
+            float(item.get("distance") or 0.0),
+            str(item.get("docId") or ""),
+            int(item.get("chunkIndex") or 0),
+        ),
+    )[:n_results]
+    return _fill_hit_texts(ordered)
 
 
 # ---------------------------------------------------------------------------
