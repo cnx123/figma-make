@@ -65,6 +65,7 @@ def _snapshot(record: dict[str, Any], queue_ahead: int = 0) -> dict[str, Any]:
         "storedChunks": stored,
         "processedChunks": processed,
         "totalChunks": total,
+        "embedEngine": record.get("embedEngine"),
         "etaSeconds": eta_seconds,
         "throughput": throughput,
         "error": record.get("error"),
@@ -131,9 +132,14 @@ def _apply_progress(job_id: str, payload: dict[str, Any]) -> None:
             record["totalChunks"] = total
             record["storedChunks"] = stored
             record["embeddedChunks"] = embedded
+            engine = payload.get("embedEngine")
+            if engine:
+                record["embedEngine"] = engine
+            engine = record.get("embedEngine")
             if total > 0:
                 record["progress"] = min(94, 4 + int(90 * embedded / total))
-                record["message"] = f"正在向量化并写入向量库 {embedded:,} / {total:,} 片段"
+                label = "正在通过本地 GPU Worker 向量化并写入向量库" if engine == "gpu-worker" else "正在向量化并写入向量库"
+                record["message"] = f"{label} {embedded:,} / {total:,} 片段"
             else:
                 record["progress"] = max(int(record.get("progress") or 0), 4)
                 record["message"] = "正在加载向量模型..."
@@ -219,6 +225,7 @@ def submit_upload(filename: str, content: bytes) -> dict[str, Any]:
         "error": None,
         "document": None,
         "duplicate": False,
+        "embedEngine": None,
         "embedStartedAt": None,
         "createdAt": now,
         "startedAt": None,

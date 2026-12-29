@@ -1,11 +1,11 @@
 """知识库接口: 文档列表 / 上传 Word 文档后台入库 + 进度查询 / 删除文档"""
 import logging
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
 from .. import knowledge_base as kb
-from .. import knowledge_jobs
+from .. import knowledge_jobs, knowledge_worker
 
 logger = logging.getLogger("server.knowledge")
 router = APIRouter()
@@ -52,6 +52,88 @@ async def get_knowledge_job(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail="入库任务不存在或已过期")
     return {"job": job}
+
+
+def _require_worker_token(
+    x_kb_worker_token: str | None = Header(default=None, alias="X-KB-Worker-Token"),
+    authorization: str | None = Header(default=None),
+) -> None:
+    supplied = x_kb_worker_token
+    if not supplied and authorization and authorization.lower().startswith("bearer "):
+        supplied = authorization[7:].strip()
+    if not knowledge_worker.verify_token(supplied):
+        raise HTTPException(status_code=401, detail="本地 GPU Worker 认证失败")
+
+
+@router.get("/api/knowledge/worker/status")
+async def get_knowledge_worker_status():
+    """查看本地 GPU Worker 是否在线及待处理窗口数"""
+    return knowledge_worker.worker_status()
+
+
+@router.post("/api/knowledge/worker/heartbeat")
+async def knowledge_worker_heartbeat(
+    payload: dict | None = Body(default=None),
+    x_kb_worker_token: str | None = Header(default=None, alias="X-KB-Worker-Token"),
+    authorization: str | None = Header(default=None),
+):
+    _require_worker_token(x_kb_worker_token, authorization)
+    body = payload or {}
+    knowledge_worker.touch_worker(
+        worker_id=body.get("workerId"),
+        device=body.get("device"),
+        model=body.get("model"),
+    )
+    return {"ok": True, "status": knowledge_worker.worker_status()}
+
+
+@router.post("/api/knowledge/worker/lease")
+async def knowledge_worker_lease(
+    payload: dict | None = Body(default=None),
+    x_kb_worker_token: str | None = Header(default=None, alias="X-KB-Worker-Token"),
+    authorization: str | None = Header(default=None),
+):
+    """本地 GPU Worker 领取一个待向量化窗口 (没有任务时 task=null)"""
+    _require_worker_token(x_kb_worker_token, authorization)
+    body = payload or {}
+    task = await run_in_threadpool(
+        knowledge_worker.lease_task,
+        body.get("workerId"),
+        body.get("device"),
+        body.get("model"),
+    )
+    return {"task": task}
+
+
+@router.post("/api/knowledge/worker/result/{task_id}")
+async def knowledge_worker_result(
+    task_id: str,
+    request: Request,
+    x_kb_worker_token: str | None = Header(default=None, alias="X-KB-Worker-Token"),
+    authorization: str | None = Header(default=None),
+):
+    """本地 GPU Worker 回传 float16 小端原始向量字节"""
+    _require_worker_token(x_kb_worker_token, authorization)
+    if not task_id or len(task_id) > 100:
+        raise HTTPException(status_code=400, detail="非法的任务 ID")
+    raw = await request.body()
+    result = await run_in_threadpool(knowledge_worker.submit_result, task_id, raw)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "向量回传失败")
+    return result
+
+
+@router.post("/api/knowledge/worker/fail/{task_id}")
+async def knowledge_worker_fail(
+    task_id: str,
+    payload: dict | None = Body(default=None),
+    x_kb_worker_token: str | None = Header(default=None, alias="X-KB-Worker-Token"),
+    authorization: str | None = Header(default=None),
+):
+    _require_worker_token(x_kb_worker_token, authorization)
+    body = payload or {}
+    await run_in_threadpool(knowledge_worker.submit_error, task_id, str(body.get("error") or ""))
+    return {"ok": True}
 
 
 @router.post("/api/knowledge/reindex")

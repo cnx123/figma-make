@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 from langchain_core.embeddings import Embeddings
 
-from . import knowledge_sparse
+from . import knowledge_sparse, knowledge_worker
 
 logger = logging.getLogger("server.knowledge")
 
@@ -1260,6 +1260,14 @@ def _stream_embed_and_add(
     total = len(chunks)
     batch_size = EMBED_BATCH_SIZE
     write_batch_size = max(batch_size, EMBED_WRITE_BATCH_SIZE)
+    use_worker = knowledge_worker.enabled()
+    if use_worker:
+        knowledge_worker.ensure_available()
+        embedder = None
+        engine = "gpu-worker"
+    else:
+        embedder = get_embeddings()
+        engine = str(getattr(embedder, "device", "unknown"))
     state: dict[str, Any] = {"embedded": 0, "stored": 0, "dim": 0}
     write_stats: dict[str, Any] = {"seconds": 0.0, "calls": 0}
     pending: dict[str, Any] = {"start": None, "blocks": []}
@@ -1273,6 +1281,7 @@ def _stream_embed_and_add(
                 "embeddedChunks": state["embedded"],
                 "storedChunks": state["stored"],
                 "totalChunks": total,
+                "embedEngine": engine,
             })
         except Exception as error:  # noqa: BLE001
             logger.debug("[Knowledge] 进度回调异常: %s", error)
@@ -1303,7 +1312,6 @@ def _stream_embed_and_add(
         write_stats["calls"] += 1
         state["stored"] += count
 
-    embedder = get_embeddings()
     t_pipeline_start = time.perf_counter()
     last_report = [0.0]
 
@@ -1314,7 +1322,13 @@ def _stream_embed_and_add(
             last_report[0] = now
             report()
 
-    for window_start, window_vectors in embedder.iter_embed_windows(chunks, progress_cb=on_embedded):
+    if use_worker:
+        session = knowledge_worker.create_session(doc_id, name, chunks, VECTOR_DIM)
+        window_iter = session.iter_windows(progress_cb=on_embedded)
+    else:
+        window_iter = embedder.iter_embed_windows(chunks, progress_cb=on_embedded)
+
+    for window_start, window_vectors in window_iter:
         window_docs = chunks[window_start:window_start + len(window_vectors)]
         vectors_arr = np.ascontiguousarray(window_vectors, dtype=np.float32)
         if vectors_arr.ndim != 2 or vectors_arr.shape[0] != len(window_docs):
@@ -1340,7 +1354,7 @@ def _stream_embed_and_add(
     if total:
         logger.info(
             "[Knowledge] 向量化完成: %d 片段 (已写库 %d) | 设备=%s | GPU向量化 %.1fs + 写库 %.1fs (%d 次 add) = %.1fs (等效 %.1f 片段/s)",
-            total, int(state["stored"]), getattr(embedder, "device", "unknown"),
+            total, int(state["stored"]), engine,
             embed_seconds, write_seconds, int(write_stats["calls"]),
             total_seconds, total / max(total_seconds, 1e-6),
         )
@@ -1419,6 +1433,8 @@ def add_document(
             logger.debug("[Knowledge] 进度回调异常: %s", error)
 
     with _write_lock:
+        if knowledge_worker.enabled():
+            knowledge_worker.ensure_available()
         stored_path.write_bytes(content)
         coll = None
         sparse_thread: threading.Thread | None = None
@@ -1556,6 +1572,8 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
     if not valid_doc_id(doc_id):
         raise ValueError("非法的文档 ID")
     with _write_lock:
+        if knowledge_worker.enabled():
+            knowledge_worker.ensure_available()
         docs = _read_manifest()
         doc = next((d for d in docs if d.get("id") == doc_id), None)
         if doc is None:
