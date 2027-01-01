@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 登录首页: 未登录时展示, 账号 admin / 密码 123456
+// 登录页: 未登录时展示, 账号由后端统一管理 (内置管理员 admin / 123456)
 import { ref, onMounted } from 'vue';
 import { toast } from 'vue-sonner';
 import { Sparkles, User, Lock, Eye, EyeOff, AlertCircle, Loader2 } from 'lucide-vue-next';
@@ -26,9 +26,7 @@ async function handleSubmit() {
   if (submitting.value) return;
   errorMessage.value = '';
   submitting.value = true;
-  // 短暂延迟让登录按钮有明确的过渡反馈
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const result = authStore.login(username.value, password.value);
+  const result = await authStore.login(username.value, password.value);
   submitting.value = false;
   if (!result.ok) {
     errorMessage.value = result.error || '登录失败，请重试';

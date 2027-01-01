@@ -27,11 +27,32 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--poll-interval", type=float, default=1.0)
+    parser.add_argument("--username", default="admin", help="管理员账号 (上传知识库需要管理员权限)")
+    parser.add_argument("--password", default="123456", help="管理员密码")
     args = parser.parse_args()
 
     path = args.file.resolve()
-    session = requests.Session()
-    session.trust_env = False  # 忽略系统代理
+
+    def new_session() -> requests.Session:
+        s = requests.Session()
+        s.trust_env = False  # 忽略系统代理
+        return s
+
+    session = new_session()
+    # 先登录获取访问令牌 (知识库上传/进度接口仅管理员可用)
+    login_resp = session.post(
+        f"{args.base}/api/auth/login",
+        json={"username": args.username, "password": args.password},
+        timeout=(10, 30),
+    )
+    if login_resp.status_code != 200:
+        print(json.dumps({
+            "status": login_resp.status_code,
+            "error": f"登录失败: {login_resp.text[:300]}",
+        }, ensure_ascii=False, indent=2), flush=True)
+        return 1
+    token = login_resp.json().get("token") or ""
+    session.headers["Authorization"] = f"Bearer {token}"
     t0 = time.time()
     with path.open("rb") as fh:
         files = {"file": (path.name, fh, DOCX_MIME or "application/octet-stream")}
@@ -84,8 +105,8 @@ def main() -> int:
                 session.close()
             except Exception:  # noqa: BLE001
                 pass
-            session = requests.Session()
-            session.trust_env = False
+            session = new_session()
+            session.headers["Authorization"] = f"Bearer {token}"
             if time.time() > deadline:
                 result["status"] = 504
                 result["error"] = f"等待入库超时 ({args.timeout}s)"

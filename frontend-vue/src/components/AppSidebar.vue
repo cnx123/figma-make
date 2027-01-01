@@ -1,18 +1,20 @@
 <script setup lang="ts">
 // 左侧边栏: 由 Header 左上角「三」按钮控制展开/收起
-// 主菜单: 新建对话 / 历史对话 / 技能 / 知识库, 点击后进入对应内容视图
+// 主菜单: 新建对话 / 历史对话 / 技能 / 知识库 / 用户管理 (仅管理员), 点击后进入对应内容视图
 import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import {
-  X, SquarePen, History, Sparkles, ChevronRight, ArrowLeft, RefreshCw, BookOpen,
+  X, SquarePen, History, Sparkles, ChevronRight, ArrowLeft, RefreshCw, BookOpen, Users,
 } from 'lucide-vue-next';
 import { useChatStore } from '@/stores/chat';
 import { useHistoryStore } from '@/stores/history';
+import { useAuthStore } from '@/stores/auth';
 import { useConversations } from '@/composables/useConversations';
 import ConversationList from '@/components/ConversationList.vue';
 import KnowledgePanel from '@/components/KnowledgePanel.vue';
 import SkillsPanel from '@/components/SkillsPanel.vue';
+import UsersPanel from '@/components/UsersPanel.vue';
 
-type SidebarView = 'menu' | 'history' | 'skills' | 'knowledge';
+type SidebarView = 'menu' | 'history' | 'skills' | 'knowledge' | 'users';
 
 const props = defineProps<{
   open: boolean;
@@ -23,6 +25,7 @@ const emit = defineEmits<{
 
 const chatStore = useChatStore();
 const historyStore = useHistoryStore();
+const authStore = useAuthStore();
 const { startNewConversation, refreshHistory } = useConversations();
 
 const view = ref<SidebarView>('menu');
@@ -43,8 +46,8 @@ function openView(next: Exclude<SidebarView, 'menu'>) {
 
 function handleKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape' || !props.open) return;
-  // 知识库弹窗/删除确认打开时, Esc 交给弹窗自己处理, 不关闭整个侧边栏
-  if (document.querySelector('[data-knowledge-modal], [data-knowledge-delete-modal], [data-skill-modal], [data-skill-delete-modal], [data-conversation-delete-modal]')) return;
+  // 知识库弹窗/删除确认/权限弹窗、技能弹窗、用户管理弹窗打开时, Esc 交给弹窗自己处理, 不关闭整个侧边栏
+  if (document.querySelector('[data-knowledge-modal], [data-knowledge-delete-modal], [data-knowledge-permission-modal], [data-skill-modal], [data-skill-delete-modal], [data-user-modal], [data-user-delete-modal], [data-conversation-delete-modal]')) return;
   handleClose();
 }
 
@@ -158,6 +161,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
                 <span class="flex-1">知识库</span>
                 <ChevronRight :size="15" class="text-gray-400" />
               </button>
+              <button
+                v-if="authStore.isAdmin"
+                type="button"
+                data-testid="sidebar-users"
+                class="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium text-gray-700 transition-colors hover:bg-gray-100 hover:text-gray-900"
+                @click="openView('users')"
+              >
+                <Users :size="17" class="text-indigo-500" />
+                <span class="flex-1">用户管理</span>
+                <ChevronRight :size="15" class="text-gray-400" />
+              </button>
             </nav>
           </div>
         </template>
@@ -196,7 +210,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
         <!-- 技能 (独立头部: 右侧带「新建技能」按钮) -->
         <SkillsPanel v-else-if="view === 'skills'" @back="view = 'menu'" />
 
-        <!-- 知识库 (独立头部: 右侧带「添加知识库」按钮) -->
+        <!-- 用户管理 (仅管理员, 独立头部: 右侧带「新建用户」按钮) -->
+        <UsersPanel v-else-if="view === 'users'" @back="view = 'menu'" />
+
+        <!-- 知识库 (独立头部: 右侧带「添加知识库」按钮, 仅管理员可见) -->
         <KnowledgePanel v-else @back="view = 'menu'" />
       </aside>
     </Transition>

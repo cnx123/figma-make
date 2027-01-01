@@ -1,5 +1,5 @@
-// 浏览器端录音（采集麦克风 -> 重采样为 16kHz 单声道 -> PCM16 WAV）
-// 后端 whisper.cpp 直接消费 WAV，因此无需任何转码依赖或在线服务。
+// 浏览器端录音（采集麦克风 -> 重采样为 24kHz 单声道 -> PCM16 WAV）
+// 保留 12kHz 奈奎斯特频率的高频细节（中文辅音更清晰），后端 DeepSeek ASR 直接消费高采样率音频。
 import { onBeforeUnmount, ref } from 'vue';
 
 export interface RecordedAudio {
@@ -7,7 +7,7 @@ export interface RecordedAudio {
   durationMs: number;
 }
 
-const TARGET_SAMPLE_RATE = 16000;
+const TARGET_SAMPLE_RATE = 24000;
 const MIN_DURATION_MS = 300;
 
 export function useSpeechRecorder() {
@@ -18,6 +18,7 @@ export function useSpeechRecorder() {
   let stream: MediaStream | null = null;
   let audioContext: AudioContext | null = null;
   let sourceNode: MediaStreamAudioSourceNode | null = null;
+  let filterNode: BiquadFilterNode | null = null;
   let processorNode: ScriptProcessorNode | null = null;
   let gainNode: GainNode | null = null;
   let chunks: Float32Array[] = [];
@@ -37,12 +38,14 @@ export function useSpeechRecorder() {
     clearTimer();
     try {
       processorNode?.disconnect();
+      filterNode?.disconnect();
       sourceNode?.disconnect();
       gainNode?.disconnect();
     } catch {
       // ignore
     }
     processorNode = null;
+    filterNode = null;
     sourceNode = null;
     gainNode = null;
     if (stream) {
@@ -83,6 +86,7 @@ export function useSpeechRecorder() {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
+          sampleRate: { ideal: 48000 },
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
@@ -102,8 +106,13 @@ export function useSpeechRecorder() {
       sampleRate = audioContext.sampleRate;
 
       sourceNode = audioContext.createMediaStreamSource(stream);
-      // ScriptProcessor 兼容性最好（Chrome/Edge 稳定可用），输出接零增益避免回声
-      processorNode = audioContext.createScriptProcessor(4096, 1, 1);
+      // 70Hz 高通：滤掉空调/桌面震动等低频噪声，让语音更干净
+      filterNode = audioContext.createBiquadFilter();
+      filterNode.type = 'highpass';
+      filterNode.frequency.value = 70;
+      filterNode.Q.value = 0.7;
+      // 较小的缓冲减少尾音丢失；输出接零增益避免回声
+      processorNode = audioContext.createScriptProcessor(2048, 1, 1);
       gainNode = audioContext.createGain();
       gainNode.gain.value = 0;
 
@@ -120,7 +129,8 @@ export function useSpeechRecorder() {
         chunks.push(mixed);
       };
 
-      sourceNode.connect(processorNode);
+      sourceNode.connect(filterNode);
+      filterNode.connect(processorNode);
       processorNode.connect(gainNode);
       gainNode.connect(audioContext.destination);
 
@@ -144,13 +154,19 @@ export function useSpeechRecorder() {
     if (!isRecording.value) {
       throw new Error('当前没有正在进行的录音');
     }
-    const recordedMs = durationMs.value || Math.round(performance.now() - startedAt);
+    // 立即置为非录音状态防止重复触发；先不释放节点，再等约 120ms 把最后一个缓冲（尾音）采集完整
+    isRecording.value = false;
+    const mySession = sessionId;
+    const recordedMs = Math.round(performance.now() - startedAt);
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    if (mySession !== sessionId) {
+      throw new Error('录音已取消');
+    }
     const rate = sampleRate;
     const collected = chunks;
     chunks = [];
     sessionId += 1;
     releaseNodes();
-    isRecording.value = false;
 
     if (recordedMs < MIN_DURATION_MS) {
       durationMs.value = 0;
@@ -171,8 +187,8 @@ export function useSpeechRecorder() {
       offset += chunk.length;
     }
 
-    // 用 OfflineAudioContext 重采样到 16k 单声道
-    let pcm16k: Float32Array;
+    // 用 OfflineAudioContext 重采样到 24k 单声道（保留更多高频辅音细节）
+    let pcm24k: Float32Array;
     const durationSec = merged.length / rate;
     const targetLength = Math.max(1, Math.round(durationSec * TARGET_SAMPLE_RATE));
     try {
@@ -184,22 +200,22 @@ export function useSpeechRecorder() {
       src.connect(offline.destination);
       src.start();
       const rendered = await offline.startRendering();
-      pcm16k = rendered.getChannelData(0);
+      pcm24k = rendered.getChannelData(0);
     } catch {
       // 环境不支持 OfflineAudioContext 时退回线性插值
-      pcm16k = new Float32Array(targetLength);
+      pcm24k = new Float32Array(targetLength);
       for (let i = 0; i < targetLength; i += 1) {
         const pos = (i * rate) / TARGET_SAMPLE_RATE;
         const lo = Math.floor(pos);
         const hi = Math.min(merged.length - 1, lo + 1);
         const frac = pos - lo;
-        pcm16k[i] = merged[Math.min(merged.length - 1, lo)] * (1 - frac) + merged[hi] * frac;
+        pcm24k[i] = merged[Math.min(merged.length - 1, lo)] * (1 - frac) + merged[hi] * frac;
       }
     }
 
     durationMs.value = recordedMs;
     return {
-      blob: encodeWav(pcm16k, TARGET_SAMPLE_RATE),
+      blob: encodeWav(pcm24k, TARGET_SAMPLE_RATE),
       durationMs: recordedMs,
     };
   }

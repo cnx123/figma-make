@@ -1,22 +1,30 @@
 <script setup lang="ts">
-// 知识库管理: 文档列表 / 添加知识库弹窗(上传 Word 文档, 后台异步入库 + 进度展示)/ 删除文档
+// 知识库管理: 文档列表 / 添加知识库弹窗 (仅管理员) / 删除文档 (仅管理员) / 访问权限管理 (仅管理员)
+// 普通用户只能看到并检索自己被授权的文档
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { toast } from 'vue-sonner';
 import {
-  ArrowLeft, Plus, BookOpen, FileText, Trash2, Upload, X, Loader2, RefreshCw,
+  ArrowLeft, Plus, BookOpen, FileText, Trash2, Upload, X, Loader2, RefreshCw, ShieldCheck,
+  Check, Globe, Lock, Users,
 } from 'lucide-vue-next';
 import {
   deleteKnowledgeDocument,
   fetchActiveKnowledgeJobs,
   fetchKnowledgeDocuments,
   fetchKnowledgeUploadJob,
+  fetchUsers,
+  updateKnowledgePermissions,
   uploadKnowledgeDocument,
 } from '@/services/api';
-import type { KnowledgeDocument, KnowledgeUploadJob } from '@/types';
+import { useAuthStore } from '@/stores/auth';
+import type { AuthUser, KnowledgeDocument, KnowledgeUploadJob } from '@/types';
 
 const emit = defineEmits<{
   (e: 'back'): void;
 }>();
+
+const authStore = useAuthStore();
+const isAdmin = computed(() => authStore.isAdmin);
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const JOB_POLL_INTERVAL_MS = 900;
@@ -54,6 +62,97 @@ const modalBusy = computed(() => submitting.value || modalJobRunning.value);
 // 删除确认
 const pendingDelete = ref<KnowledgeDocument | null>(null);
 const deletingId = ref<string | null>(null);
+
+// ---------- 访问权限管理 (仅管理员) ----------
+const pendingPermission = ref<KnowledgeDocument | null>(null);
+const permissionUsers = ref<AuthUser[]>([]);
+const permissionLoading = ref(false);
+const permissionError = ref('');
+const permissionSaveError = ref('');
+const permissionSaving = ref(false);
+const permissionMode = ref<'restricted' | 'public'>('restricted');
+const permissionAllowed = ref<string[]>([]);
+
+function docAccessInfo(doc: KnowledgeDocument): { label: string; cls: string } {
+  const mode = doc.access?.mode ?? 'restricted';
+  if (mode === 'public') return { label: '所有用户可访问', cls: 'bg-emerald-50 text-emerald-600' };
+  if (!isAdmin.value) return { label: '已授权', cls: 'bg-emerald-50 text-emerald-600' };
+  const count = doc.access?.allowedUsers?.length ?? 0;
+  if (count > 0) return { label: `已授权 ${count} 人`, cls: 'bg-indigo-50 text-indigo-600' };
+  return { label: '仅管理员', cls: 'bg-gray-100 text-gray-500' };
+}
+
+async function loadPermissionUsers() {
+  permissionLoading.value = true;
+  permissionError.value = '';
+  try {
+    const list = await fetchUsers();
+    permissionUsers.value = list.filter((u) => u.role !== 'admin' && u.enabled !== false);
+  } catch (error) {
+    permissionError.value = errorMessage(error, '加载用户列表失败');
+  } finally {
+    permissionLoading.value = false;
+  }
+}
+
+function openPermissionModal(doc: KnowledgeDocument) {
+  if (!isAdmin.value) return;
+  pendingPermission.value = doc;
+  permissionMode.value = doc.access?.mode === 'public' ? 'public' : 'restricted';
+  permissionAllowed.value = [...(doc.access?.allowedUsers ?? [])];
+  permissionSaveError.value = '';
+  void loadPermissionUsers();
+}
+
+function closePermissionModal() {
+  if (permissionSaving.value) return;
+  pendingPermission.value = null;
+  permissionSaveError.value = '';
+}
+
+function isPermissionUserChecked(username: string): boolean {
+  return permissionAllowed.value.includes(username);
+}
+
+function togglePermissionUser(username: string) {
+  if (permissionMode.value !== 'restricted') return;
+  if (permissionAllowed.value.includes(username)) {
+    permissionAllowed.value = permissionAllowed.value.filter((name) => name !== username);
+  } else {
+    permissionAllowed.value = [...permissionAllowed.value, username];
+  }
+}
+
+function toggleAllPermissionUsers() {
+  if (permissionMode.value !== 'restricted') return;
+  const selectable = permissionUsers.value.map((u) => u.username);
+  if (selectable.length > 0 && selectable.every((name) => permissionAllowed.value.includes(name))) {
+    permissionAllowed.value = [];
+  } else {
+    permissionAllowed.value = selectable;
+  }
+}
+
+async function savePermission() {
+  const doc = pendingPermission.value;
+  if (!doc || permissionSaving.value) return;
+  permissionSaving.value = true;
+  permissionSaveError.value = '';
+  try {
+    const payloadUsers = permissionMode.value === 'restricted' ? permissionAllowed.value : [];
+    const access = await updateKnowledgePermissions(doc.id, {
+      mode: permissionMode.value,
+      allowedUsers: payloadUsers,
+    });
+    documents.value = documents.value.map((item) => (item.id === doc.id ? { ...item, access } : item));
+    pendingPermission.value = null;
+    toast.success(`已更新「${doc.name}」的访问权限`);
+  } catch (error) {
+    permissionSaveError.value = errorMessage(error, '保存权限失败，请稍后重试');
+  } finally {
+    permissionSaving.value = false;
+  }
+}
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
@@ -345,17 +444,18 @@ async function confirmDelete() {
 function handleKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return;
   if (pendingDelete.value) cancelDelete();
+  else if (pendingPermission.value) closePermissionModal();
   else if (modalOpen.value) closeAddModal();
 }
 
-watch([modalOpen, pendingDelete], ([modal, pending]) => {
-  if (modal || pending) window.addEventListener('keydown', handleKeydown);
+watch([modalOpen, pendingDelete, pendingPermission], ([modal, pending, permission]) => {
+  if (modal || pending || permission) window.addEventListener('keydown', handleKeydown);
   else window.removeEventListener('keydown', handleKeydown);
 });
 
 onMounted(() => {
   void loadDocuments();
-  void resumeActiveJobs();
+  if (isAdmin.value) void resumeActiveJobs();
 });
 onBeforeUnmount(() => {
   unmounted = true;
@@ -384,6 +484,7 @@ onBeforeUnmount(() => {
       <span class="text-sm font-semibold text-gray-900">知识库</span>
     </div>
     <button
+      v-if="isAdmin"
       type="button"
       data-testid="knowledge-add-button"
       class="flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-indigo-700"
@@ -462,10 +563,18 @@ onBeforeUnmount(() => {
       <div class="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-50 text-indigo-500">
         <BookOpen :size="22" />
       </div>
-      <p class="text-sm font-medium text-gray-700">暂无知识库</p>
-      <p class="text-xs leading-relaxed text-gray-400">
-        点击右上角「添加知识库」上传 Word 文档（.docx），系统会自动解析并存入知识库。
-      </p>
+      <template v-if="isAdmin">
+        <p class="text-sm font-medium text-gray-700">暂无知识库</p>
+        <p class="text-xs leading-relaxed text-gray-400">
+          点击右上角「添加知识库」上传 Word 文档（.docx），系统会自动解析并存入知识库。
+        </p>
+      </template>
+      <template v-else>
+        <p class="text-sm font-medium text-gray-700">暂无可访问的知识库</p>
+        <p class="text-xs leading-relaxed text-gray-400">
+          请联系管理员为你开通知识库访问权限。
+        </p>
+      </template>
     </div>
 
     <!-- 已入库文档列表 -->
@@ -483,22 +592,45 @@ onBeforeUnmount(() => {
           </div>
           <div class="min-w-0 flex-1">
             <p class="truncate text-sm font-medium text-gray-900" :title="doc.name">{{ doc.name }}</p>
-            <p class="mt-1 text-[11px] leading-relaxed text-gray-400">
-              {{ formatSize(doc.size) }} · {{ formatDateTime(doc.createdAt) }}
+            <p class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] leading-relaxed text-gray-400">
+              <span>{{ formatSize(doc.size) }} · {{ formatDateTime(doc.createdAt) }}</span>
+              <span
+                class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                :class="docAccessInfo(doc).cls"
+                data-testid="knowledge-access-badge"
+              >
+                <Globe v-if="doc.access?.mode === 'public'" :size="10" />
+                <Lock v-else :size="10" />
+                {{ docAccessInfo(doc).label }}
+              </span>
             </p>
           </div>
-          <button
-            type="button"
-            class="shrink-0 rounded-md p-1.5 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50"
-            :disabled="deletingId !== null"
-            title="删除文档"
-            aria-label="删除文档"
-            data-testid="knowledge-delete-button"
-            @click="askDelete(doc)"
-          >
-            <Loader2 v-if="deletingId === doc.id" :size="15" class="animate-spin text-red-500" />
-            <Trash2 v-else :size="15" />
-          </button>
+          <div class="flex shrink-0 items-center gap-0.5">
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="shrink-0 rounded-md p-1.5 text-gray-400 transition-colors hover:bg-indigo-50 hover:text-indigo-600"
+              title="访问权限"
+              aria-label="访问权限"
+              data-testid="knowledge-permission-button"
+              @click="openPermissionModal(doc)"
+            >
+              <ShieldCheck :size="15" />
+            </button>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="shrink-0 rounded-md p-1.5 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="deletingId !== null"
+              title="删除文档"
+              aria-label="删除文档"
+              data-testid="knowledge-delete-button"
+              @click="askDelete(doc)"
+            >
+              <Loader2 v-if="deletingId === doc.id" :size="15" class="animate-spin text-red-500" />
+              <Trash2 v-else :size="15" />
+            </button>
+          </div>
         </div>
       </div>
     </template>
@@ -538,7 +670,7 @@ onBeforeUnmount(() => {
           </div>
 
           <p class="mt-3 text-xs leading-relaxed text-gray-500">
-            目前仅支持 Word 文档（.docx），单个文件不超过 20MB。上传后会在后台解析、向量化并存入知识库，可随时关闭窗口等待完成。
+            目前仅支持 Word 文档（.docx），单个文件不超过 20MB。
           </p>
 
           <!-- 后台入库进度 (当前弹窗正在上传的任务) -->
@@ -657,6 +789,174 @@ onBeforeUnmount(() => {
                 {{ submitting ? '提交中...' : '确定' }}
               </button>
             </template>
+          </div>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+
+  <!-- 访问权限管理弹窗 (仅管理员) -->
+  <Teleport to="body">
+    <Transition
+      enter-active-class="transition-opacity duration-200"
+      leave-active-class="transition-opacity duration-150"
+      enter-from-class="opacity-0"
+      leave-to-class="opacity-0"
+    >
+      <div
+        v-if="pendingPermission"
+        class="fixed inset-0 z-[10001] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
+        data-knowledge-permission-modal
+        @click.self="closePermissionModal"
+      >
+        <div class="flex max-h-[86vh] w-full max-w-md flex-col rounded-2xl bg-white p-5 shadow-2xl">
+          <div class="flex shrink-0 items-center justify-between">
+            <div class="flex items-center gap-2 text-base font-semibold text-gray-900">
+              <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-100 text-indigo-600">
+                <ShieldCheck :size="17" />
+              </div>
+              访问权限
+            </div>
+            <button
+              type="button"
+              class="rounded-md p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700 disabled:opacity-50"
+              :disabled="permissionSaving"
+              title="关闭"
+              @click="closePermissionModal"
+            >
+              <X :size="18" />
+            </button>
+          </div>
+
+          <!-- 权限范围 -->
+          <div class="mt-4 grid shrink-0 grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="knowledge-permission-mode-restricted"
+              :disabled="permissionSaving"
+              :class="[
+                'rounded-xl border px-3 py-2.5 text-left transition-colors disabled:opacity-60',
+                permissionMode === 'restricted'
+                  ? 'border-indigo-500 bg-indigo-50/70'
+                  : 'border-gray-200 bg-white hover:border-indigo-200 hover:bg-indigo-50/30',
+              ]"
+              @click="permissionMode = 'restricted'"
+            >
+              <span class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
+                <Lock :size="13" :class="permissionMode === 'restricted' ? 'text-indigo-600' : 'text-gray-400'" />
+                仅授权用户
+              </span>
+              <span class="mt-1 block text-[11px] leading-relaxed text-gray-500">管理员 + 下方勾选的用户可用</span>
+            </button>
+            <button
+              type="button"
+              data-testid="knowledge-permission-mode-public"
+              :disabled="permissionSaving"
+              :class="[
+                'rounded-xl border px-3 py-2.5 text-left transition-colors disabled:opacity-60',
+                permissionMode === 'public'
+                  ? 'border-indigo-500 bg-indigo-50/70'
+                  : 'border-gray-200 bg-white hover:border-indigo-200 hover:bg-indigo-50/30',
+              ]"
+              @click="permissionMode = 'public'"
+            >
+              <span class="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
+                <Globe :size="13" :class="permissionMode === 'public' ? 'text-indigo-600' : 'text-gray-400'" />
+                所有登录用户
+              </span>
+              <span class="mt-1 block text-[11px] leading-relaxed text-gray-500">任何已登录用户都可检索</span>
+            </button>
+          </div>
+
+          <!-- 授权用户列表 -->
+          <div v-if="permissionMode === 'restricted'" class="mt-3 flex min-h-0 flex-1 flex-col">
+            <div class="flex shrink-0 items-center justify-between px-1">
+              <span class="flex items-center gap-1.5 text-xs font-medium text-gray-700">
+                <Users :size="13" class="text-indigo-500" />
+                授权用户
+              </span>
+              <button
+                v-if="permissionUsers.length > 0"
+                type="button"
+                class="rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 disabled:opacity-40"
+                :disabled="permissionSaving || permissionLoading"
+                data-testid="knowledge-permission-select-all"
+                @click="toggleAllPermissionUsers"
+              >
+                {{ permissionUsers.every((u) => permissionAllowed.includes(u.username)) ? '取消全选' : '全选' }}
+              </button>
+            </div>
+            <div class="mt-1.5 min-h-0 flex-1 overflow-y-auto rounded-xl border border-gray-200 bg-gray-50/50 p-1.5" data-testid="knowledge-permission-users">
+              <div
+                v-if="permissionLoading"
+                class="flex items-center justify-center gap-2 py-6 text-xs text-gray-400"
+              >
+                <Loader2 :size="14" class="animate-spin" /> 正在加载用户列表...
+              </div>
+              <div v-else-if="permissionError" class="px-2 py-5 text-center text-xs text-red-500">
+                {{ permissionError }}
+                <button type="button" class="ml-1 text-indigo-600 hover:underline" @click="loadPermissionUsers">重试</button>
+              </div>
+              <p v-else-if="permissionUsers.length === 0" class="px-2 py-5 text-center text-xs leading-relaxed text-gray-400">
+                暂无其他普通用户<br />
+                可先在左侧边栏「用户管理」中新建用户
+              </p>
+              <div v-else class="flex flex-col gap-0.5">
+                <button
+                  v-for="user in permissionUsers"
+                  :key="user.username"
+                  type="button"
+                  data-testid="knowledge-permission-user-option"
+                  :data-username="user.username"
+                  :aria-pressed="isPermissionUserChecked(user.username)"
+                  :disabled="permissionSaving"
+                  :class="[
+                    'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors',
+                    isPermissionUserChecked(user.username)
+                      ? 'bg-indigo-50 font-medium text-indigo-700'
+                      : 'text-gray-700 hover:bg-white',
+                  ]"
+                  @click="togglePermissionUser(user.username)"
+                >
+                  <span
+                    :class="[
+                      'flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors',
+                      isPermissionUserChecked(user.username)
+                        ? 'border-indigo-600 bg-indigo-600 text-white'
+                        : 'border-gray-300 bg-white text-transparent',
+                    ]"
+                  >
+                    <Check v-if="isPermissionUserChecked(user.username)" :size="11" :stroke-width="3" />
+                  </span>
+                  <span class="min-w-0 flex-1 truncate">{{ user.username }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <p v-if="permissionSaveError" class="mt-2 shrink-0 text-xs text-red-600" data-testid="knowledge-permission-error">
+            {{ permissionSaveError }}
+          </p>
+
+          <div class="mt-4 flex shrink-0 justify-end gap-2">
+            <button
+              type="button"
+              :disabled="permissionSaving"
+              class="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-50 disabled:opacity-50"
+              @click="closePermissionModal"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="knowledge-permission-save"
+              :disabled="permissionSaving"
+              class="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              @click="savePermission"
+            >
+              <Loader2 v-if="permissionSaving" :size="15" class="animate-spin" />
+              {{ permissionSaving ? '保存中...' : '保存' }}
+            </button>
           </div>
         </div>
       </div>

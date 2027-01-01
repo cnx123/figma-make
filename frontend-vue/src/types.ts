@@ -110,6 +110,26 @@ export interface ConversationRecord {
 export const FIGMA_URL_REGEX =
   /https?:\/\/([\w.-]+\.)?figma\.com\/(file|design|proto|board)\/[\w-]+/i;
 
+export type UserRole = 'admin' | 'user';
+
+/** 登录用户 (由后端账号体系统一管理) */
+export interface AuthUser {
+  username: string;
+  displayName: string;
+  role: UserRole;
+  enabled?: boolean;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** 知识库文档访问权限: restricted=仅管理员+授权用户, public=所有登录用户 */
+export interface KnowledgeAccess {
+  mode: 'restricted' | 'public';
+  allowedUsers?: string[];
+  owner?: string;
+  granted?: boolean;
+}
+
 export interface KnowledgeDocument {
   id: string;
   name: string;
@@ -122,6 +142,10 @@ export interface KnowledgeDocument {
   vectorDim?: number;
   createdAt: number;
   updatedAt: number;
+  /** 上传者用户名 */
+  ownerUsername?: string;
+  /** 权限配置 (管理员可见完整授权名单; 普通用户仅能看到 mode) */
+  access?: KnowledgeAccess;
 }
 
 /** 聊天框选中的单个知识库 (可多选, 发给后端走知识库问答工作流) */

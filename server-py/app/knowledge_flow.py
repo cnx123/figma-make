@@ -33,6 +33,9 @@ class KnowledgeState(TypedDict, total=False):
     docName: str
     docIds: list[str]
     docNames: list[str]
+    # 当前登录用户有权访问的文档 ID (由 /api/chat 鉴权后传入, 检索只能在授权范围内召回)
+    authorizedDocIds: list[str]
+    username: str
     expandedQuery: str
     keywords: list[str]
     queryVector: list[float]
@@ -212,6 +215,13 @@ async def kb_retrieve_node(state: KnowledgeState) -> dict:
     """3. 关键字 + 向量混合检索: 在选中的一篇或多篇知识库文档范围内同时按语义相似度和 BM25 关键词召回片段"""
     vector = state.get("queryVector") or []
     doc_ids, doc_names = _state_doc_refs(state)
+    # 权限兜底: 仅允许检索当前用户已授权的文档, 未授权文档即使被传入也不会参与召回
+    authorized = state.get("authorizedDocIds")
+    if authorized is not None:
+        allowed = {str(item).strip() for item in authorized if str(item or "").strip()}
+        filtered = [(doc_id, name) for doc_id, name in zip(doc_ids, doc_names) if doc_id in allowed]
+        doc_ids = [doc_id for doc_id, _ in filtered]
+        doc_names = [name for _, name in filtered]
     query = (state.get("expandedQuery") or state.get("question") or "").strip()
     keywords = state.get("keywords") or []
     # 多文档时按文档数量扩大候选池, 避免某篇文档被其他文档挤掉
@@ -222,14 +232,19 @@ async def kb_retrieve_node(state: KnowledgeState) -> dict:
         query[:80],
         keywords,
     )
-    hits = await asyncio.to_thread(
-        kb.hybrid_search,
-        query,
-        keywords,
-        top_k=candidate_limit,
-        query_vector=vector,
-        doc_ids=doc_ids or None,
-    )
+    if doc_ids:
+        hits = await asyncio.to_thread(
+            kb.hybrid_search,
+            query,
+            keywords,
+            top_k=candidate_limit,
+            query_vector=vector,
+            doc_ids=doc_ids,
+        )
+    else:
+        # 没有任何已授权文档: 绝不回退成全库检索
+        logger.warning("[KB] 当前用户无可检索的已授权文档, 返回空结果")
+        hits = []
     return {
         "candidates": hits,
         "kbRetrieve": {

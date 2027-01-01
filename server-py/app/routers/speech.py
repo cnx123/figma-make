@@ -30,13 +30,14 @@ async def speech_transcribe(
     file: UploadFile = File(...),
     language: str = Form("auto"),
     prompt: str = Form(""),
+    context: str = Form(""),
 ):
     raw = await file.read()
     if len(raw) > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=400, detail="音频文件过大（最大 30MB）")
     try:
         # 在线程池里执行 CPU 密集的本地推理，避免阻塞事件循环
-        result = await run_in_threadpool(transcribe_bytes, raw, language, prompt)
+        result = await run_in_threadpool(transcribe_bytes, raw, language, prompt, context[:1500] if context else "")
     except SpeechError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001

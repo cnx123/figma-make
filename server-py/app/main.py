@@ -8,9 +8,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from . import auth as auth_service
 from . import knowledge_base as kb
 from .config import PORT, UPLOAD_DIR
-from .routers import chat, conversations, health, knowledge, project, skills, speech, template, upload
+from .routers import auth, chat, conversations, health, knowledge, project, skills, speech, template, upload
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +30,7 @@ app.add_middleware(
 )
 
 app.include_router(chat.router)
+app.include_router(auth.router)
 app.include_router(health.router)
 app.include_router(template.router)
 app.include_router(upload.router)
@@ -48,6 +50,14 @@ async def root():
 @app.on_event("startup")
 async def startup():
     logger.info("🚀 Traditional graph built (Vue 3 output). Server port: %d", PORT)
+    try:
+        users = await run_in_threadpool(auth_service.ensure_seeded)
+        logger.info(
+            "[Auth] 账号体系就绪: %d 个用户 (%s)",
+            len(users), ", ".join(str(u.get("username")) for u in users[:5]),
+        )
+    except Exception as error:  # noqa: BLE001
+        logger.warning("[Auth] 初始化账号失败: %s", error)
     try:
         cleaned = await run_in_threadpool(kb.cleanup_orphans)
         if cleaned.get("removed"):

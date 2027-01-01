@@ -11,10 +11,11 @@ import re
 import urllib.request
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from .. import knowledge_base as kb
 from ..config import EDIT_NODE_HANDLERS, KNOWLEDGE_NODE_HANDLERS, MCP_NODE_HANDLERS, NODE_HANDLERS, UPLOAD_DIR
 from ..edit_flow import edit_agent
 from ..graph import traditional_agent
@@ -22,6 +23,7 @@ from ..knowledge_flow import knowledge_agent
 from ..mcp_flow import mcp_agent
 from ..normalizer import normalize_file_map
 from ..skills import build_skill_prompt
+from .auth import get_optional_user
 
 logger = logging.getLogger("server.chat")
 router = APIRouter()
@@ -107,10 +109,33 @@ def _resolve_image_paths(urls: list[str]) -> list[str]:
 
 
 @router.post("/api/chat")
-async def chat(body: ChatRequest):
+async def chat(body: ChatRequest, user: dict | None = Depends(get_optional_user)):
     messages = body.messages
     thread_id = body.threadId or "default-thread"
     mock_config = body.mockConfig
+
+    # 知识库检索权限校验: 未登录 401; 普通用户检索未授权文档 403 (管理员始终可用)
+    requested_kb_ids: list[str] = []
+    for raw_id in [*(body.knowledgeDocIds or []), *([body.knowledgeDocId] if body.knowledgeDocId else [])]:
+        doc_id = str(raw_id or "").strip()
+        if doc_id and doc_id not in requested_kb_ids:
+            requested_kb_ids.append(doc_id)
+    authorized_kb_ids: list[str] = []
+    if requested_kb_ids:
+        if not user:
+            raise HTTPException(status_code=401, detail="请先登录后再使用知识库检索")
+        allowed = set(kb.accessible_doc_ids(user))
+        denied = [doc_id for doc_id in requested_kb_ids if doc_id not in allowed]
+        if denied:
+            logger.warning(
+                "[KB Auth] 用户 %s 无权检索知识库文档: %s",
+                user.get("username"), ", ".join(denied),
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="无权限检索所选知识库内容，请联系管理员开通该知识库的访问权限",
+            )
+        authorized_kb_ids = list(requested_kb_ids)
 
     # 每次请求使用独立的 checkpoint 线程: 前端刷新后会复用同一个 threadId (如 project-xxx-v1),
     # 若共用 LangGraph 线程, 上一次运行的 pagesCode/componentsCode 会按 path reducer 与本次合并,
@@ -166,6 +191,9 @@ async def chat(body: ChatRequest):
                     "docId": kb_ids[0],
                     "docName": "、".join(kb_names),
                     "skillPrompt": skill_prompt,
+                    # 权限兜底: 检索节点只允许在当前用户已授权的文档范围内召回
+                    "authorizedDocIds": authorized_kb_ids,
+                    "username": (user or {}).get("username") or "",
                 }
                 async for chunk in knowledge_agent.astream(input_state, stream_mode="updates"):
                     for node_name, node_output in chunk.items():

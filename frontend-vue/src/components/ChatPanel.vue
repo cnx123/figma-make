@@ -10,6 +10,7 @@ import { toast } from 'vue-sonner';
 import { useChat } from '@/composables/useChat';
 import { useChatStore } from '@/stores/chat';
 import { useSandpackStore } from '@/stores/sandpack';
+import { useAuthStore } from '@/stores/auth';
 import {
   fetchKnowledgeDocuments, fetchSkills, fetchSpeechStatus, transcribeSpeech, uploadImage,
 } from '@/services/api';
@@ -30,6 +31,8 @@ const { messages, isLoading, sendMessage } = useChat();
 const { openHistory, startNewConversation } = useConversations();
 const chatStore = useChatStore();
 const sandpackStore = useSandpackStore();
+const authStore = useAuthStore();
+const isAdmin = computed(() => authStore.isAdmin);
 const { messageThoughts, versions, projectName, typingMessageIds } = storeToRefs(chatStore);
 
 const scrollRef = ref<HTMLDivElement | null>(null);
@@ -254,18 +257,32 @@ function speechErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '语音识别失败，请重试';
 }
 
+// 语音识别上下文: 已输入内容、最近对话、已选知识库/技能，用于纠正同音字与技术术语
+function buildSpeechContext(): string {
+  const parts: string[] = [];
+  const typed = inputValue.value.trim();
+  if (typed) parts.push(`用户输入框已输入：${typed.slice(-200)}`);
+  const recent = messages.value
+    .filter((m) => typeof m.content === 'string' && m.content.trim())
+    .slice(-4)
+    .map((m) => `${m.role === 'user' ? '用户' : '助手'}：${String(m.content).replace(/\s+/g, ' ').slice(0, 220)}`);
+  if (recent.length > 0) parts.push(`最近对话：\n${recent.join('\n')}`);
+  if (selectedKnowledge.value.length > 0) {
+    parts.push(`已选知识库：${selectedKnowledge.value.map((k) => k.docName).join('、')}`);
+  }
+  if (selectedSkills.value.length > 0) {
+    parts.push(`已选技能：${selectedSkills.value.map((s) => s.skillName).join('、')}`);
+  }
+  return parts.join('\n').slice(-1200);
+}
+
 async function finishSpeechRecording() {
   if (!isRecording.value || isTranscribing.value) return;
-  let recorded: { blob: Blob; durationMs: number };
-  try {
-    recorded = await stopRecording();
-  } catch (error) {
-    toast.error(speechErrorMessage(error));
-    return;
-  }
+  // 先置为识别中，避免等待尾音期间重复点击触发再次录音
   isTranscribing.value = true;
   try {
-    const result = await transcribeSpeech(recorded.blob);
+    const recorded = await stopRecording();
+    const result = await transcribeSpeech(recorded.blob, 'auto', buildSpeechContext());
     const text = (result.text || '').trim();
     if (!text) {
       toast.error('未识别到语音内容，请靠近麦克风后重试');
@@ -773,8 +790,14 @@ function handleRollback(version: ProjectVersion) {
             v-else-if="kbDocuments.length === 0"
             class="px-3 py-6 text-center text-xs leading-relaxed text-gray-400"
           >
-            暂无知识库<br />
-            请先在左侧边栏「知识库」中上传 Word 文档
+            <template v-if="isAdmin">
+              暂无知识库<br />
+              请先在左侧边栏「知识库」中上传 Word 文档
+            </template>
+            <template v-else>
+              暂无可访问的知识库<br />
+              如需检索知识库内容，请联系管理员开通权限
+            </template>
           </div>
           <div v-else class="max-h-64 overflow-y-auto p-1.5">
             <button

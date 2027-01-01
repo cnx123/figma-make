@@ -1,10 +1,161 @@
-// SSE 流式聊天服务 (移植自原 services/api.ts)
+// SSE 流式聊天服务 + 后端接口封装 (登录鉴权 / 知识库权限 / 技能 / 对话 / 语音)
 import { API_BASE_URL, SSE_CONFIG } from '@/constants/config';
 import type {
-  ChatMessage, ConversationRecord, ConversationSummary,
+  AuthUser, ChatMessage, ConversationRecord, ConversationSummary, KnowledgeAccess,
   KnowledgeDocumentsResponse, KnowledgeSelection, KnowledgeUploadJob, ProjectVersion, Skill,
-  SkillPayload, SkillSelection, StreamEvent,
+  SkillPayload, SkillSelection, StreamEvent, UserRole,
 } from '@/types';
+
+const AUTH_STORAGE_KEY = 'figma-make-auth';
+
+/** 带 HTTP 状态码的接口错误 (便于区分 401 登录失效 / 403 无权限) */
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+/** 读取本地登录令牌 (与 stores/auth.ts 使用同一存储键) */
+export function getAuthToken(): string {
+  try {
+    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    if (!raw) return '';
+    const data = JSON.parse(raw) as { token?: unknown } | null;
+    return typeof data?.token === 'string' ? data.token : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 统一请求入口: 自动携带 Authorization: Bearer <token> */
+export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers ?? undefined);
+  const token = getAuthToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return fetch(input, { ...init, headers });
+}
+
+async function readErrorDetail(response: Response, fallback: string): Promise<string> {
+  const detail = await response.json().catch(() => ({} as { detail?: unknown }));
+  const message = (detail as { detail?: unknown })?.detail;
+  return typeof message === 'string' && message ? message : fallback;
+}
+
+async function throwIfError(response: Response, fallback: string): Promise<void> {
+  if (!response.ok) {
+    throw new ApiError(await readErrorDetail(response, `${fallback}: ${response.status}`), response.status);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 账号与权限
+// ---------------------------------------------------------------------------
+
+export interface LoginResponse {
+  token: string;
+  user: AuthUser;
+}
+
+export async function loginUser(username: string, password: string): Promise<LoginResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  await throwIfError(response, '登录失败');
+  return response.json();
+}
+
+export async function fetchMe(): Promise<AuthUser> {
+  const response = await apiFetch(`${API_BASE_URL}/api/auth/me`);
+  await throwIfError(response, '获取当前用户失败');
+  const data = await response.json();
+  if (!data?.user) throw new ApiError('获取当前用户失败：后端未返回用户信息', response.status);
+  return data.user as AuthUser;
+}
+
+export async function logoutUser(): Promise<void> {
+  await apiFetch(`${API_BASE_URL}/api/auth/logout`, { method: 'POST' });
+}
+
+export async function fetchUsers(): Promise<AuthUser[]> {
+  const response = await apiFetch(`${API_BASE_URL}/api/auth/users`);
+  await throwIfError(response, '获取用户列表失败');
+  const data = await response.json();
+  return Array.isArray(data.users) ? (data.users as AuthUser[]) : [];
+}
+
+export interface CreateUserPayload {
+  username: string;
+  password: string;
+  role?: UserRole;
+}
+
+export async function createUser(payload: CreateUserPayload): Promise<AuthUser> {
+  const response = await apiFetch(`${API_BASE_URL}/api/auth/users`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  await throwIfError(response, '新建用户失败');
+  const data = await response.json();
+  if (!data?.user) throw new ApiError('新建用户失败：后端未返回用户信息', response.status);
+  return data.user as AuthUser;
+}
+
+export interface UpdateUserPayload {
+  password?: string;
+  role?: UserRole;
+  enabled?: boolean;
+}
+
+export async function updateUser(username: string, payload: UpdateUserPayload): Promise<AuthUser> {
+  const response = await apiFetch(`${API_BASE_URL}/api/auth/users/${encodeURIComponent(username)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  await throwIfError(response, '保存用户失败');
+  const data = await response.json();
+  if (!data?.user) throw new ApiError('保存用户失败：后端未返回用户信息', response.status);
+  return data.user as AuthUser;
+}
+
+export async function deleteUser(username: string): Promise<void> {
+  const response = await apiFetch(`${API_BASE_URL}/api/auth/users/${encodeURIComponent(username)}`, {
+    method: 'DELETE',
+  });
+  await throwIfError(response, '删除用户失败');
+}
+
+export interface KnowledgePermissionPayload {
+  mode: 'restricted' | 'public';
+  allowedUsers: string[];
+}
+
+export async function updateKnowledgePermissions(
+  docId: string,
+  payload: KnowledgePermissionPayload,
+): Promise<KnowledgeAccess> {
+  const response = await apiFetch(`${API_BASE_URL}/api/knowledge/documents/${encodeURIComponent(docId)}/permissions`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  await throwIfError(response, '保存知识库权限失败');
+  const data = await response.json();
+  return (data?.access ?? payload) as KnowledgeAccess;
+}
+
+// ---------------------------------------------------------------------------
+// 聊天 / 模板 / 项目 / 历史对话
+// ---------------------------------------------------------------------------
 
 export async function streamChat(
   messages: ChatMessage[],
@@ -15,7 +166,7 @@ export async function streamChat(
   knowledge?: KnowledgeSelection[],
   skills?: SkillSelection[],
 ): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/chat`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -39,7 +190,8 @@ export async function streamChat(
   });
 
   if (!response.ok || !response.body) {
-    throw new Error(`Chat request failed: ${response.status}`);
+    const detail = await readErrorDetail(response, `Chat request failed: ${response.status}`);
+    throw new ApiError(detail, response.status);
   }
 
   const reader = response.body.getReader();
@@ -70,7 +222,7 @@ export async function streamChat(
 }
 
 export async function fetchTemplateFiles(): Promise<Record<string, { code: string }>> {
-  const response = await fetch(`${API_BASE_URL}/api/template/vue3-ts`);
+  const response = await apiFetch(`${API_BASE_URL}/api/template/vue3-ts`);
   if (!response.ok) throw new Error(`Template request failed: ${response.status}`);
   return response.json();
 }
@@ -80,7 +232,7 @@ export async function deleteProject(
   projectId: string,
   uploadUrls: string[] = [],
 ): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/projects/delete`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/projects/delete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ projectId, uploadUrls }),
@@ -106,7 +258,7 @@ export interface SaveConversationPayload {
 
 /** 历史对话列表 (按最近更新时间倒序) */
 export async function fetchConversations(): Promise<ConversationSummary[]> {
-  const response = await fetch(`${API_BASE_URL}/api/conversations`);
+  const response = await apiFetch(`${API_BASE_URL}/api/conversations`);
   if (!response.ok) throw new Error(`获取历史对话失败: ${response.status}`);
   const data = await response.json();
   return Array.isArray(data.conversations) ? data.conversations : [];
@@ -114,7 +266,7 @@ export async function fetchConversations(): Promise<ConversationSummary[]> {
 
 /** 单个历史对话完整内容 (消息、思维链、版本、生成文件) */
 export async function fetchConversation(id: string): Promise<ConversationRecord> {
-  const response = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`);
+  const response = await apiFetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`);
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
     throw new Error(detail.detail ?? `加载历史对话失败: ${response.status}`);
@@ -127,7 +279,7 @@ export async function saveConversation(
   id: string,
   payload: SaveConversationPayload,
 ): Promise<ConversationSummary | null> {
-  const response = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -139,7 +291,7 @@ export async function saveConversation(
 
 /** 删除后端某条历史对话 */
 export async function deleteConversation(id: string): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
   if (!response.ok) throw new Error(`删除历史对话失败: ${response.status}`);
@@ -148,7 +300,7 @@ export async function deleteConversation(id: string): Promise<void> {
 export async function uploadImage(file: File): Promise<{ url: string }> {
   const formData = new FormData();
   formData.append('file', file);
-  const response = await fetch(`${API_BASE_URL}/api/upload/image`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/upload/image`, {
     method: 'POST',
     body: formData,
   });
@@ -159,10 +311,16 @@ export async function uploadImage(file: File): Promise<{ url: string }> {
   return response.json();
 }
 
-/** 知识库文档列表 */
+// ---------------------------------------------------------------------------
+// 知识库
+// ---------------------------------------------------------------------------
+
+/** 当前用户可访问的知识库文档列表 (普通用户只会看到已授权的文档) */
 export async function fetchKnowledgeDocuments(): Promise<KnowledgeDocumentsResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/knowledge/documents`);
-  if (!response.ok) throw new Error(`获取知识库列表失败: ${response.status}`);
+  const response = await apiFetch(`${API_BASE_URL}/api/knowledge/documents`);
+  if (!response.ok) {
+    throw new ApiError(await readErrorDetail(response, `获取知识库列表失败: ${response.status}`), response.status);
+  }
   const data = await response.json();
   return {
     documents: Array.isArray(data.documents) ? data.documents : [],
@@ -174,17 +332,16 @@ export async function fetchKnowledgeDocuments(): Promise<KnowledgeDocumentsRespo
   };
 }
 
-/** 上传 Word 文档到知识库：后端立即返回后台入库任务，通过 fetchKnowledgeUploadJob 轮询进度 */
+/** 上传 Word 文档到知识库 (仅管理员)：后端立即返回后台入库任务，通过 fetchKnowledgeUploadJob 轮询进度 */
 export async function uploadKnowledgeDocument(file: File): Promise<KnowledgeUploadJob> {
   const formData = new FormData();
   formData.append('file', file);
-  const response = await fetch(`${API_BASE_URL}/api/knowledge/documents`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/knowledge/documents`, {
     method: 'POST',
     body: formData,
   });
   if (!response.ok) {
-    const detail = await response.json().catch(() => ({}));
-    throw new Error(detail.detail ?? `文档入库失败: ${response.status}`);
+    throw new ApiError(await readErrorDetail(response, `文档入库失败: ${response.status}`), response.status);
   }
   const data = await response.json();
   if (!data.job?.jobId) throw new Error('文档入库失败：后端未返回任务信息');
@@ -193,7 +350,7 @@ export async function uploadKnowledgeDocument(file: File): Promise<KnowledgeUplo
 
 /** 查询单个后台入库任务的进度 */
 export async function fetchKnowledgeUploadJob(jobId: string): Promise<KnowledgeUploadJob> {
-  const response = await fetch(`${API_BASE_URL}/api/knowledge/jobs/${encodeURIComponent(jobId)}`);
+  const response = await apiFetch(`${API_BASE_URL}/api/knowledge/jobs/${encodeURIComponent(jobId)}`);
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
     throw new Error(detail.detail ?? `查询入库进度失败: ${response.status}`);
@@ -205,13 +362,27 @@ export async function fetchKnowledgeUploadJob(jobId: string): Promise<KnowledgeU
 
 /** 进行中的后台入库任务（刷新页面后恢复进度显示） */
 export async function fetchActiveKnowledgeJobs(): Promise<KnowledgeUploadJob[]> {
-  const response = await fetch(`${API_BASE_URL}/api/knowledge/jobs?active=true`);
+  const response = await apiFetch(`${API_BASE_URL}/api/knowledge/jobs?active=true`);
   if (!response.ok) throw new Error(`获取入库任务失败: ${response.status}`);
   const data = await response.json();
   return Array.isArray(data.jobs) ? (data.jobs as KnowledgeUploadJob[]) : [];
 }
 
-/** 语音识别结果（本机离线 whisper.cpp） */
+/** 删除知识库文档 (同时删除其全部向量片段，仅管理员) */
+export async function deleteKnowledgeDocument(id: string): Promise<void> {
+  const response = await apiFetch(`${API_BASE_URL}/api/knowledge/documents/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail ?? `删除文档失败: ${response.status}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 语音识别
+// ---------------------------------------------------------------------------
+
 export interface SpeechTranscriptionResult {
   text: string;
   language: string;
@@ -235,20 +406,22 @@ export interface SpeechStatus {
 
 /** 查询本机离线语音识别引擎与模型状态 */
 export async function fetchSpeechStatus(): Promise<SpeechStatus> {
-  const response = await fetch(`${API_BASE_URL}/api/speech/status`);
+  const response = await apiFetch(`${API_BASE_URL}/api/speech/status`);
   if (!response.ok) throw new Error(`获取语音识别状态失败: ${response.status}`);
   return response.json();
 }
 
-/** 上传 WAV 录音到本机后端，由 whisper.cpp 离线转写（支持自动/中文/英文） */
+/** 上传 WAV 录音到后端转写 (context 为可选上下文, 用于纠正同音字与专业术语) */
 export async function transcribeSpeech(
   audio: Blob,
   language: 'auto' | 'zh' | 'en' = 'auto',
+  context: string = '',
 ): Promise<SpeechTranscriptionResult> {
   const formData = new FormData();
   formData.append('file', audio, 'speech.wav');
   formData.append('language', language);
-  const response = await fetch(`${API_BASE_URL}/api/speech/transcribe`, {
+  if (context) formData.append('context', context.slice(0, 1500));
+  const response = await apiFetch(`${API_BASE_URL}/api/speech/transcribe`, {
     method: 'POST',
     body: formData,
   });
@@ -259,20 +432,13 @@ export async function transcribeSpeech(
   return response.json();
 }
 
-/** 删除知识库文档 (同时删除其全部向量片段) */
-export async function deleteKnowledgeDocument(id: string): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/knowledge/documents/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  if (!response.ok) {
-    const detail = await response.json().catch(() => ({}));
-    throw new Error(detail.detail ?? `删除文档失败: ${response.status}`);
-  }
-}
+// ---------------------------------------------------------------------------
+// 技能
+// ---------------------------------------------------------------------------
 
 /** 技能列表 (内置 + 自定义) */
 export async function fetchSkills(): Promise<Skill[]> {
-  const response = await fetch(`${API_BASE_URL}/api/skills`);
+  const response = await apiFetch(`${API_BASE_URL}/api/skills`);
   if (!response.ok) throw new Error(`获取技能列表失败: ${response.status}`);
   const data = await response.json();
   return Array.isArray(data.skills) ? data.skills : [];
@@ -280,7 +446,7 @@ export async function fetchSkills(): Promise<Skill[]> {
 
 /** 新建自定义技能 (保存常用模板步骤, 之后可一键复用) */
 export async function createSkill(payload: SkillPayload): Promise<Skill> {
-  const response = await fetch(`${API_BASE_URL}/api/skills`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/skills`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -296,7 +462,7 @@ export async function createSkill(payload: SkillPayload): Promise<Skill> {
 
 /** 更新自定义技能 (内置技能不可修改) */
 export async function updateSkill(id: string, payload: SkillPayload): Promise<Skill> {
-  const response = await fetch(`${API_BASE_URL}/api/skills/${encodeURIComponent(id)}`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/skills/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -312,7 +478,7 @@ export async function updateSkill(id: string, payload: SkillPayload): Promise<Sk
 
 /** 删除自定义技能 (内置技能不可删除) */
 export async function deleteSkill(id: string): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/skills/${encodeURIComponent(id)}`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/skills/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
   if (!response.ok) {

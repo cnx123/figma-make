@@ -51,28 +51,48 @@ pnpm dev   # http://localhost:5173，/api 代理到 FastAPI (localhost:7002)
 - **向量化加速**：检测到 `DmlExecutionProvider`（Windows 安装 `requirements-gpu-windows.txt`：`onnxruntime-directml` + `onnx` + `onnxconverter-common`）时自动使用 DirectML GPU 向量化，否则回退 CPU；可用环境变量 `KNOWLEDGE_EMBED_DEVICE=cpu` 强制 CPU。首次启用会把 `model_optimized.onnx` 转成 FP16 + CLS-only 的 `model_dml_fp16.onnx` 缓存到模型目录；向量化按 64 行/批、32 token 对齐分桶、4096 片段/窗执行，Chroma 写库批次 4096（可用 `KNOWLEDGE_EMBED_WRITE_BATCH_SIZE` 调整）。真实 7002 上传 10MB 文档 / 95,336 片段全链路 **123~125s**（解析 3.5s、GPU 向量化 82~84s、Chroma 写库 35~39s，稀疏索引构建约 9s 并行）；已有 95,336 条其他文档向量的隔离库再上传新 10MB 文档 **135.6s**
 - **HNSW 检索参数**：启动时会把 Chroma collection 的 `hnsw.ef_search` 调整到 `KNOWLEDGE_HNSW_EF_SEARCH`（默认 1000）并重新获取句柄使其立即生效；相比默认 100，9 万+ 片段新索引的稠密 Top12 命中从 0/14 提升到 4/14（精确余弦 5/14），混合检索耗时仍在 ~35ms
 - **重复文档去重**：上传时按原始 `.docx` 内容 SHA-256 与已有文档比对，内容完全相同的重复上传直接复用已有文档与向量索引（实测同一 10MB 文档重新上传约 0.3s 返回，不重复写入向量库，避免重复向量导致 HNSW 插入耗时恶化到 5 分钟以上）
+- **账号与知识库权限**：后端真实账号体系（`server-py/app/auth.py`，PBKDF2 加盐密码 + HMAC 签名令牌，首次启动自动创建管理员 `admin / 123456`，数据存于 `%LOCALAPPDATA%/duyi-figma-make/auth/`，可用 `AUTH_DIR` 覆盖）。角色分「管理员 / 普通用户」：仅管理员可上传、删除知识库文档、重建索引与修改文档权限，侧边栏额外提供「用户管理」用于新建 / 编辑 / 重置密码 / 停用 / 删除用户；每篇知识库文档有独立访问权限（`restricted` 仅管理员 + 指定授权用户，或 `public` 所有登录用户；旧文档缺省为 `restricted`）。普通用户只能看到并选择自己被授权的文档，`POST /api/chat` 携带知识库检索时后端会校验登录态（未登录 401）与逐文档授权（未授权 403），检索节点还会按授权范围二次过滤，未授权文档不会参与召回；删除用户会同步清理其授权记录
 
 ## 接口
 
 | 接口 | 说明 |
 |---|---|
-| `POST /api/chat` | SSE 流式生成：`{ messages, threadId?, mockConfig?, files? }` |
+| `POST /api/chat` | SSE 流式生成：`{ messages, threadId?, mockConfig?, files?, knowledgeDocIds? }`；携带知识库检索时需 `Authorization: Bearer <token>`，未登录 401、检索未授权文档 403 |
+| `POST /api/auth/login` | 账号密码登录，返回 `{ token, user }`（令牌默认 7 天有效） |
+| `GET /api/auth/me` | 当前登录用户信息（校验令牌 / 恢复登录态） |
+| `POST /api/auth/logout` | 退出登录 |
+| `GET /api/auth/users` | 用户列表（仅管理员） |
+| `POST /api/auth/users` | 新建用户 `{ username, password, displayName?, role? }`（仅管理员） |
+| `PUT /api/auth/users/{username}` | 修改显示名 / 重置密码 / 调整角色 / 启用停用（仅管理员） |
+| `DELETE /api/auth/users/{username}` | 删除用户并清理其知识库授权（仅管理员） |
 | `GET /api/template/vue3-ts` | Sandpack 模板文件 `{ "/path": { code } }` |
 | `POST /api/upload/image` | 图片上传（配置 `ALI_OSS_*` 走 OSS，否则存本地 `uploads/`） |
 | `GET /api/conversations` | 历史对话列表（按最近更新倒序） |
 | `GET /api/conversations/{id}` | 单条历史对话完整内容（消息 / 思维链 / 版本 / 代码文件） |
 | `PUT /api/conversations/{id}` | 保存或更新对话快照 |
 | `DELETE /api/conversations/{id}` | 删除某条历史对话 |
-| `GET /api/knowledge/documents` | 知识库文档列表与片段总数 |
-| `POST /api/knowledge/documents` | 上传 Word 文档（multipart `file`，仅 `.docx`，≤20MB），校验后立即返回 `202` 与后台入库任务 `job`（`jobId`） |
-| `GET /api/knowledge/jobs?active=true` | 后台入库任务列表（`active=true` 只返回排队 / 解析 / 向量化中的任务，用于刷新后恢复进度） |
-| `GET /api/knowledge/jobs/{jobId}` | 查询单个入库任务进度（`status` / `progress` / `processedChunks` / `totalChunks` / `etaSeconds` / `document` / `error`） |
-| `DELETE /api/knowledge/documents/{id}` | 删除知识库文档及其全部向量片段（同时清理该文档的持久化稀疏索引） |
-| `POST /api/knowledge/reindex` | 按最新切分规则重建指定/全部文档索引（同步，重建完成后自动刷新稀疏索引） |
+| `GET /api/knowledge/documents` | 当前用户可访问的知识库文档列表与片段总数（需登录；管理员可见全部并附带权限配置） |
+| `POST /api/knowledge/documents` | 上传 Word 文档（multipart `file`，仅 `.docx`，≤20MB，仅管理员），校验后立即返回 `202` 与后台入库任务 `job`（`jobId`） |
+| `GET /api/knowledge/jobs?active=true` | 后台入库任务列表（仅管理员；`active=true` 只返回排队 / 解析 / 向量化中的任务，用于刷新后恢复进度） |
+| `GET /api/knowledge/jobs/{jobId}` | 查询单个入库任务进度（仅管理员；`status` / `progress` / `processedChunks` / `totalChunks` / `etaSeconds` / `document` / `error`） |
+| `PUT /api/knowledge/documents/{id}/permissions` | 设置文档访问权限 `{ mode: "restricted" \| "public", allowedUsers: [...] }`（仅管理员） |
+| `DELETE /api/knowledge/documents/{id}` | 删除知识库文档及其全部向量片段（仅管理员，同时清理该文档的持久化稀疏索引） |
+| `POST /api/knowledge/reindex` | 按最新切分规则重建指定/全部文档索引（仅管理员；同步，重建完成后自动刷新稀疏索引） |
+
+### 知识库权限测试
+
+```powershell
+# 隔离实例上的 46 项权限全链路验证 (需先以临时 AUTH_DIR / KNOWLEDGE_DIR 启动 7099 端口测试实例)
+server-py\.venv\Scripts\python.exe test-data\kb_permission_e2e.py <随机后缀>
+# 检索节点授权兜底 + 权限判定纯函数单测 (无需启动服务)
+server-py\.venv\Scripts\python.exe test-data\kb_permission_retrieval_unit.py
+```
 
 ## 环境变量
 
 参见 `server-py/.env.example`。`.env` 含密钥，已被 `.gitignore` 忽略，请勿提交。
+
+账号相关可选变量：`AUTH_DIR`（账号数据目录，默认 `%LOCALAPPDATA%/duyi-figma-make/auth`）、`AUTH_TOKEN_TTL_SECONDS`（登录令牌有效期，默认 604800 秒）、`AUTH_ADMIN_USERNAME` / `AUTH_ADMIN_PASSWORD`（首次初始化时内置管理员的账号与密码，默认 `admin / 123456`）。
 
 ## License
 

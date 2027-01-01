@@ -64,7 +64,7 @@ function handleLogout() {
   sandpackStore.clearGeneratedFiles();
   sandpackStore.setIsAssembling(false);
   chatStore.createNewProject();
-  authStore.logout();
+  void authStore.logout();
   // 整页重载回干净的登录页, 同时彻底释放预览沙箱状态
   window.location.reload();
 }
@@ -176,6 +176,20 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', handleClickOutsi
             v-if="isDropdownOpen"
             class="absolute right-0 top-full z-50 mt-2 w-48 rounded-xl border border-gray-200 bg-white p-1 shadow-lg"
           >
+            <div class="mb-1 border-b border-gray-100 px-3 py-2">
+              <p class="truncate text-sm font-medium text-gray-900" data-testid="current-user-name">{{ authStore.username }}</p>
+              <p class="mt-1 flex items-center gap-1.5">
+                <span
+                  :class="[
+                    'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                    authStore.isAdmin ? 'bg-indigo-50 text-indigo-600' : 'bg-gray-100 text-gray-500',
+                  ]"
+                  data-testid="current-user-role"
+                >
+                  {{ authStore.isAdmin ? '管理员' : '普通用户' }}
+                </span>
+              </p>
+            </div>
             <button
               class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-gray-700 transition-colors hover:bg-gray-100"
               @click="isDropdownOpen = false"

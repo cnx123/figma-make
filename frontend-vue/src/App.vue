@@ -6,6 +6,8 @@ import LoginView from '@/components/LoginView.vue';
 import { useAuthStore } from '@/stores/auth';
 
 const authStore = useAuthStore();
+// 启动时校验本地登录令牌是否仍然有效 (过期 / 被停用则回到登录页)
+void authStore.refreshSession();
 </script>
 
 <template>

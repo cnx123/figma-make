@@ -1258,11 +1258,123 @@ def warmup_runtime() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 业务操作: 列表 / 入库 / 删除 / 检索
+# 业务操作: 权限 / 列表 / 入库 / 删除 / 检索
 # ---------------------------------------------------------------------------
 
-def list_documents() -> dict[str, Any]:
+ACCESS_MODES = ("restricted", "public")
+
+
+def _normalize_access(doc: dict[str, Any]) -> dict[str, Any]:
+    """读取文档访问控制配置 (兼容旧文档: 缺省视为「仅管理员 + 已授权用户」)"""
+    mode = doc.get("accessMode")
+    mode = mode if mode in ACCESS_MODES else "restricted"
+    allowed: list[str] = []
+    raw_users = doc.get("allowedUsers")
+    if isinstance(raw_users, list):
+        for item in raw_users:
+            name = str(item or "").strip()
+            if name and name not in allowed:
+                allowed.append(name)
+    return {
+        "mode": mode,
+        "allowedUsers": allowed,
+        "owner": str(doc.get("ownerUsername") or "").strip(),
+    }
+
+
+def can_access_doc(user: dict[str, Any] | None, doc: dict[str, Any] | None) -> bool:
+    """当前用户是否有权检索/使用该知识库文档: 管理员始终可用; 普通用户需文档为公开或已被授权"""
+    if not isinstance(user, dict) or not user.get("username") or not isinstance(doc, dict):
+        return False
+    if user.get("role") == "admin":
+        return True
+    access = _normalize_access(doc)
+    if access["mode"] == "public":
+        return True
+    return user.get("username") in access["allowedUsers"]
+
+
+def accessible_doc_ids(user: dict[str, Any] | None) -> list[str]:
+    """当前用户可访问的文档 ID 列表"""
+    if not isinstance(user, dict) or not user.get("username"):
+        return []
+    with _manifest_lock:
+        docs = _read_manifest()
+    return [str(d.get("id")) for d in docs if d.get("id") and can_access_doc(user, d)]
+
+
+def get_document(doc_id: str) -> dict[str, Any] | None:
+    with _manifest_lock:
+        docs = _read_manifest()
+    return next((d for d in docs if d.get("id") == doc_id), None)
+
+
+def set_document_permissions(
+    doc_id: str,
+    mode: str = "restricted",
+    allowed_users: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """设置知识库文档的访问权限 (仅管理员可调用, 由路由层校验)"""
+    if mode not in ACCESS_MODES:
+        raise ValueError("不支持的权限模式")
+    clean_users: list[str] = []
+    for item in allowed_users or []:
+        name = str(item or "").strip()
+        if name and name not in clean_users:
+            clean_users.append(name)
+    with _manifest_lock:
+        docs = _read_manifest()
+        target = next((d for d in docs if d.get("id") == doc_id), None)
+        if target is None:
+            return None
+        target["accessMode"] = mode
+        target["allowedUsers"] = clean_users
+        target["permissionsUpdatedAt"] = _now_ms()
+        _write_manifest(docs)
+        updated = dict(target)
+    logger.info(
+        "[Knowledge] 更新文档权限: %s | mode=%s | allowedUsers=%s",
+        doc_id, mode, ",".join(clean_users) or "-",
+    )
+    return updated
+
+
+def remove_user_permissions(username: str) -> int:
+    """用户被删除后, 从所有知识库文档的授权名单中移除该用户"""
+    name = str(username or "").strip()
+    if not name:
+        return 0
+    with _manifest_lock:
+        docs = _read_manifest()
+        changed = 0
+        for doc in docs:
+            users = doc.get("allowedUsers")
+            if isinstance(users, list) and name in users:
+                doc["allowedUsers"] = [u for u in users if u != name]
+                doc["permissionsUpdatedAt"] = _now_ms()
+                changed += 1
+        if changed:
+            _write_manifest(docs)
+    return changed
+
+
+def list_documents(user: dict[str, Any] | None = None) -> dict[str, Any]:
+    """文档列表: 传入 user 时只返回该用户有权访问的文档 (管理员可见全部并附带权限配置)"""
     docs = _read_manifest()
+    if user is not None:
+        is_admin = user.get("role") == "admin"
+        visible: list[dict[str, Any]] = []
+        for doc in docs:
+            if not can_access_doc(user, doc):
+                continue
+            item = dict(doc)
+            access = _normalize_access(doc)
+            if is_admin:
+                item["access"] = access
+            else:
+                item["access"] = {"mode": access["mode"], "granted": True}
+            visible.append(item)
+        docs = visible
     docs.sort(key=lambda d: int(d.get("createdAt") or 0), reverse=True)
     return {
         "documents": docs,
@@ -1525,6 +1637,9 @@ def add_document(
     content: bytes,
     progress_cb: ProgressCallback | None = None,
     doc_id: str | None = None,
+    owner_username: str = "",
+    access_mode: str = "restricted",
+    allowed_users: list[str] | None = None,
 ) -> dict[str, Any]:
     """解析上传的 Word 文档 -> 章节感知语义切分 -> 流式向量化+并发写入 Chroma, 返回文档信息"""
     global _index_generation
@@ -1621,6 +1736,12 @@ def add_document(
             "vectorStore": "compact-int8" if use_compact else "chroma",
             "createdAt": now,
             "updatedAt": now,
+            # 权限: 默认仅管理员 + 后续被授权的用户可检索
+            "ownerUsername": str(owner_username or "").strip(),
+            "accessMode": access_mode if access_mode in ACCESS_MODES else "restricted",
+            "allowedUsers": [
+                str(u).strip() for u in (allowed_users or []) if str(u or "").strip()
+            ],
         }
         docs = _read_manifest()
         docs.append(doc)

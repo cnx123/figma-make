@@ -151,7 +151,7 @@ def _apply_progress(job_id: str, payload: dict[str, Any]) -> None:
         record["updatedAt"] = now
 
 
-def _run_job(job_id: str, filename: str, content: bytes, doc_id: str) -> None:
+def _run_job(job_id: str, filename: str, content: bytes, doc_id: str, owner_username: str = "") -> None:
     with _lock:
         record = _jobs.get(job_id)
         if record is None:
@@ -175,7 +175,9 @@ def _run_job(job_id: str, filename: str, content: bytes, doc_id: str) -> None:
                 job_id, reused_existing.get("id"), filename,
             )
         else:
-            document = kb.add_document(filename, content, progress_cb=on_progress, doc_id=doc_id)
+            document = kb.add_document(
+                filename, content, progress_cb=on_progress, doc_id=doc_id, owner_username=owner_username
+            )
     except Exception as error:  # noqa: BLE001
         logger.exception("[Knowledge] 后台入库失败 job=%s file=%s", job_id, filename)
         message = str(error) or "文档解析或入库失败"
@@ -211,7 +213,7 @@ def _run_job(job_id: str, filename: str, content: bytes, doc_id: str) -> None:
             record["updatedAt"] = now
 
 
-def submit_upload(filename: str, content: bytes) -> dict[str, Any]:
+def submit_upload(filename: str, content: bytes, owner_username: str = "") -> dict[str, Any]:
     """创建后台入库任务 (队列串行执行) 并立即返回任务快照"""
     now = _now_ms()
     job_id = f"job-{now}-{uuid.uuid4().hex[:6]}"
@@ -219,6 +221,7 @@ def submit_upload(filename: str, content: bytes) -> dict[str, Any]:
     record: dict[str, Any] = {
         "jobId": job_id,
         "documentId": doc_id,
+        "ownerUsername": str(owner_username or "").strip(),
         "documentName": kb._clean_filename(filename),
         "size": len(content),
         "status": "queued",
@@ -242,7 +245,7 @@ def submit_upload(filename: str, content: bytes) -> dict[str, Any]:
         _jobs[job_id] = record
         snapshot = _snapshot(record, _queue_ahead_locked(record))
     try:
-        _executor.submit(_run_job, job_id, filename, content, doc_id)
+        _executor.submit(_run_job, job_id, filename, content, doc_id, str(owner_username or "").strip())
     except Exception:
         with _lock:
             _jobs.pop(job_id, None)

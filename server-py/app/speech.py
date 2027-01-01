@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 import requests
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfilt
 
 from opencc import OpenCC
 
@@ -129,10 +129,15 @@ _local_http.trust_env = False  # 本机回环请求绕过系统代理，否则�
 # ------------------------------ DeepSeek ASR 云端大模型（主引擎） ------------------------------
 # 接口: POST https://api.deepseek.com/v1/tools/asr，multipart 上传整段音频，返回完整文本
 # 直接复用 .env 中已配置的 DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL，不需要额外 Key
+# ASR 接口不支持提示词/热词，因此在识别后追加一次快速文本纠错（DeepSeek Flash 关闭思考模式，约 0.4~0.6s）：
+# 结合上下文修正同音错别字、中英文技术术语与标点，纠错失败或超时自动退回原始转写结果
 DEEPSEEK_ENGINE_LABEL = "DeepSeek ASR 大模型（云端）"
 DEEPSEEK_MODEL_LABEL = "deepseek-asr"
 DEEPSEEK_ASR_TIMEOUT = (3, 20)
+DEEPSEEK_ASR_MAX_SECONDS = 115  # 接口上限 120 秒，留出余量；更长录音自动按静音分段识别
+DEEPSEEK_PROOFREAD_TIMEOUT = float(os.getenv("SPEECH_PROOFREAD_TIMEOUT", "3.0"))
 _deepseek_http = requests.Session()
+_deepseek_http.trust_env = False
 _deepseek_http_lock = threading.Lock()
 
 
@@ -147,33 +152,47 @@ def _deepseek_asr_configured() -> bool:
     return bool(_deepseek_api_key())
 
 
-def _deepseek_asr_url() -> str:
+def _deepseek_base_url() -> str:
     base = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").strip().rstrip("/")
     if base.endswith("/v1"):
         base = base[:-3]
-    return f"{base}/v1/tools/asr"
+    return base
 
 
-def _run_deepseek_transcribe(wav_bytes: bytes, lang: str, duration_sec: float) -> dict:
-    """调用 DeepSeek 语音识别接口（云端大模型，单次上传整段 WAV，支持自动识别语种）。"""
-    if not (wav_bytes[:4] == b"RIFF" or wav_bytes[:4] == b"OggS"):
-        raise RuntimeError("DeepSeek ASR 仅支持 WAV 或 Ogg Opus 音频")
+def _deepseek_asr_url() -> str:
+    return f"{_deepseek_base_url()}/v1/tools/asr"
+
+
+def _deepseek_chat_url() -> str:
+    return f"{_deepseek_base_url()}/v1/chat/completions"
+
+
+def _speech_proofread_enabled() -> bool:
+    raw = (os.getenv("SPEECH_PROOFREAD_ENABLED", "1") or "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _speech_proofread_model() -> str:
+    return (os.getenv("SPEECH_PROOFREAD_MODEL") or os.getenv("DEEPSEEK_MODEL") or "deepseek-flash").strip()
+
+
+def _deepseek_asr_once(wav_bytes: bytes) -> dict:
+    """单次调用 DeepSeek ASR 接口 (音频需 <=120 秒 / <=8MiB)。"""
     key = _deepseek_api_key()
     if not key:
         raise RuntimeError("未配置 DEEPSEEK_API_KEY")
-    started = time.time()
     filename = "audio.wav" if wav_bytes[:4] == b"RIFF" else "audio.ogg"
     mime = "audio/wav" if filename.endswith(".wav") else "audio/ogg"
-    try:
-        with _deepseek_http_lock:
+    with _deepseek_http_lock:
+        try:
             resp = _deepseek_http.post(
                 _deepseek_asr_url(),
                 headers={"Authorization": f"Bearer {key}"},
                 files={"file": (filename, wav_bytes, mime)},
                 timeout=DEEPSEEK_ASR_TIMEOUT,
             )
-    except requests.Timeout as exc:
-        raise RuntimeError("DeepSeek ASR 请求超时") from exc
+        except requests.Timeout as exc:
+            raise RuntimeError("DeepSeek ASR 请求超时") from exc
     if not resp.ok:
         detail = ""
         try:
@@ -186,22 +205,188 @@ def _run_deepseek_transcribe(wav_bytes: bytes, lang: str, duration_sec: float) -
         payload = resp.json()
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"DeepSeek ASR 返回内容无法解析: {(resp.text or '')[:200]}") from exc
+    return payload if isinstance(payload, dict) else {}
 
-    raw_text = str(payload.get("text") or "")
+
+def _split_wav_for_asr(wav_bytes: bytes, max_seconds: int = DEEPSEEK_ASR_MAX_SECONDS) -> list[bytes]:
+    """把超长 WAV (单声道 PCM16，任意采样率) 在能量最低点附近切成多段, 每段 <= max_seconds。"""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            channels = wf.getnchannels()
+            rate = wf.getframerate()
+            width = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+        if channels != 1 or width != 2 or rate <= 0:
+            return [wav_bytes]
+        samples = np.frombuffer(frames, dtype=np.int16)
+        total = len(samples)
+        max_samples = max_seconds * rate
+        if total <= max_samples:
+            return [wav_bytes]
+        chunks: list[bytes] = []
+        pos = 0
+        search_span = 2 * rate  # 在目标切点前 2 秒内找能量最低处, 避免切断词语
+        hop = max(1, rate // 100)  # 10ms
+        while pos < total:
+            if total - pos <= max_samples:
+                chunks.append(_pack_pcm16_wav(samples[pos:], rate))
+                break
+            ideal_end = pos + max_samples
+            start = max(pos + int(max_samples * 0.6), ideal_end - search_span)
+            window = samples[start:ideal_end].astype(np.float32)
+            n_frames = len(window) // hop
+            if n_frames > 0:
+                energies = np.array([
+                    float(np.sqrt(np.mean(window[i * hop:(i + 1) * hop] ** 2))) for i in range(n_frames)
+                ])
+                best_frame = int(np.argmin(energies))
+                cut = start + best_frame * hop
+            else:
+                cut = ideal_end
+            cut = max(pos + 1, min(cut, ideal_end))
+            chunks.append(_pack_pcm16_wav(samples[pos:cut], rate))
+            pos = cut
+        return chunks or [wav_bytes]
+    except Exception:  # noqa: BLE001
+        return [wav_bytes]
+
+
+def _pack_pcm16_wav(samples: np.ndarray, rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(np.asarray(samples, dtype=np.int16).tobytes())
+    return buf.getvalue()
+
+
+_PROOFREAD_SYSTEM_PROMPT = (
+    "你是语音转写文本纠错助手。用户说的话被语音识别成文字，可能包含同音字、近音字、专业术语、英文大小写和标点错误。\n"
+    "任务：只修正明显错误的同音/近音错别字、中英文技术术语、英文大小写与标点断句。\n"
+    "严格遵守：\n"
+    "1. 不改变用户原意，不增删信息，不回答问题，不续写，不解释，不扩写。\n"
+    "2. 没有把握的地方必须保持原样，不要为了通顺而改写句子。\n"
+    "3. 只输出修正后的文本本身，不要加引号、编号、前缀或任何说明。"
+)
+
+
+def _proofread_guard(raw: str, corrected: str) -> str | None:
+    """校验纠错结果是否可信: 返回可采用的文本, 不可信时返回 None (保留原始转写)。"""
+    text = (corrected or "").strip()
+    if not text:
+        return None
+    # 去掉模型偶发包裹的引号 / 代码块
+    text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
+    for left, right in (('"', '"'), ("“", "”"), ("「", "」"), ("『", "』"), ("'", "'")):
+        if len(text) >= 2 and text.startswith(left) and text.endswith(right):
+            text = text[len(left):-len(right)].strip()
+    if not text:
+        return None
+    # 明显是解释/拒答/改写说明时直接拒绝
+    reject_prefixes = ("抱歉", "对不起", "作为", "无法", "以下是", "纠正后", "修正后", "修改后", "原文", "说明", "注：", "注意")
+    if text.startswith(reject_prefixes) or "```" in text:
+        return None
+    if "\n\n" in text and "\n\n" not in raw:
+        return None
+    raw = raw.strip()
+    # 长度突变保护: 纠错不应大幅增删内容
+    raw_len, new_len = len(raw), len(text)
+    if new_len < max(1, int(raw_len * 0.45)) or new_len > int(raw_len * 1.5) + 10:
+        return None
+    # 数字必须保留 (允许原文没有数字时补充如 Vue3, 但不允许丢掉原有数字)
+    for token in re.findall(r"\d+(?:\.\d+)?", raw):
+        if token not in text:
+            return None
+    return text
+
+
+def _proofread_text(raw_text: str, context: str = "") -> tuple[str, int]:
+    """语音转写后的快速文本纠错 (上下文感知): 返回 (最终文本, 耗时毫秒)。失败时原样返回。"""
+    started = time.time()
+    raw = (raw_text or "").strip()
+    if not raw or not _deepseek_api_key() or not _speech_proofread_enabled():
+        return raw_text, 0
+    ctx = (context or "").strip()
+    if len(ctx) > 1200:
+        ctx = ctx[-1200:]
+    user_parts: list[str] = []
+    if ctx:
+        user_parts.append(f"【上下文，仅用于判断术语，不要输出】\n{ctx}")
+    user_parts.append(f"【待纠错的语音转写文本】\n{raw}")
+    body = {
+        "model": _speech_proofread_model(),
+        "temperature": 0,
+        "max_tokens": max(120, min(1200, int(len(raw) * 2.2) + 80)),
+        "thinking": {"type": "disabled"},
+        "messages": [
+            {"role": "system", "content": _PROOFREAD_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ],
+    }
+    try:
+        with _deepseek_http_lock:
+            resp = _deepseek_http.post(
+                _deepseek_chat_url(),
+                headers={"Authorization": f"Bearer {_deepseek_api_key()}", "Content-Type": "application/json"},
+                json=body,
+                timeout=(2, DEEPSEEK_PROOFREAD_TIMEOUT),
+            )
+        if not resp.ok:
+            logger.warning("[Speech] 语音纠错请求失败 HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
+            return raw_text, int((time.time() - started) * 1000)
+        payload = resp.json()
+        message = ((payload.get("choices") or [{}])[0].get("message") or {})
+        corrected = str(message.get("content") or "")
+        final = _proofread_guard(raw, corrected)
+        elapsed_ms = int((time.time() - started) * 1000)
+        if final is None or final == raw:
+            return raw_text, elapsed_ms
+        logger.info("[Speech] 上下文纠错应用 (%dms): %s -> %s", elapsed_ms, raw[:120], final[:120])
+        return final, elapsed_ms
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Speech] 语音纠错异常，保留原始转写: %s", exc)
+        return raw_text, int((time.time() - started) * 1000)
+
+
+def _run_deepseek_transcribe(wav_bytes: bytes, lang: str, duration_sec: float, context: str = "") -> dict:
+    """调用 DeepSeek 语音识别接口（云端大模型，单次上传整段 WAV，支持自动识别语种）。
+    识别完成后用上下文做一次快速同音字/术语纠错；超长音频按静音分段识别。"""
+    if not (wav_bytes[:4] == b"RIFF" or wav_bytes[:4] == b"OggS"):
+        raise RuntimeError("DeepSeek ASR 仅支持 WAV 或 Ogg Opus 音频")
+    if not _deepseek_api_key():
+        raise RuntimeError("未配置 DEEPSEEK_API_KEY")
+    started = time.time()
+    asr_started = time.time()
+    chunks = _split_wav_for_asr(wav_bytes) if wav_bytes[:4] == b"RIFF" else [wav_bytes]
+    parts: list[str] = []
+    api_duration_ms = 0
+    for chunk in chunks:
+        payload = _deepseek_asr_once(chunk)
+        part_text = str(payload.get("text") or "").strip()
+        if part_text:
+            parts.append(part_text)
+        chunk_duration = payload.get("duration_ms")
+        if isinstance(chunk_duration, (int, float)) and chunk_duration > 0:
+            api_duration_ms += int(round(chunk_duration))
+    raw_text = "".join(parts) if len(re.findall(r"[\u4e00-\u9fff]", "".join(parts))) >= 2 else " ".join(parts)
+    asr_elapsed_ms = int((time.time() - asr_started) * 1000)
+    # 先做确定性清洗（转简体、标点、常见误写），再用上下文纠错修正同音字与术语
     cleaned = _clean_text(raw_text)
+    final_text, proofread_ms = _proofread_text(cleaned, context)
+    final_text = _clean_text(final_text) if final_text != cleaned else cleaned
     elapsed_ms = int((time.time() - started) * 1000)
-    api_duration_ms = payload.get("duration_ms")
-    if isinstance(api_duration_ms, (int, float)) and api_duration_ms > 0:
-        duration_ms = int(round(api_duration_ms))
+    if api_duration_ms > 0:
+        duration_ms = api_duration_ms
     else:
         duration_ms = int(round(duration_sec * 1000))
-    detected_lang = _guess_lang_from_text(cleaned, lang)
+    detected_lang = _guess_lang_from_text(final_text, lang)
     logger.info(
-        "语音识别完成 engine=deepseek-asr model=%s lang=%s elapsed=%dms chars=%d",
-        DEEPSEEK_MODEL_LABEL, detected_lang, elapsed_ms, len(cleaned),
+        "语音识别完成 engine=deepseek-asr model=%s lang=%s elapsed=%dms (asr=%dms proofread=%dms chunks=%d) chars=%d",
+        DEEPSEEK_MODEL_LABEL, detected_lang, elapsed_ms, asr_elapsed_ms, proofread_ms, len(chunks), len(final_text),
     )
     return {
-        "text": cleaned,
+        "text": final_text,
         "language": detected_lang,
         "durationMs": duration_ms,
         "elapsedMs": elapsed_ms,
@@ -935,49 +1120,111 @@ def _resample(samples: np.ndarray, src_rate: int, target_rate: int = 16000) -> n
 
 
 def _normalize_audio(data: bytes) -> tuple[bytes, float]:
-    """把 WAV 统一为 16k 单声道、音量归一、去掉首尾静音。失败时原样返回。"""
+    """WAV 预处理：保留高采样率细节（最高 24k，供云端 ASR 使用）、去直流/低频、音量归一、
+    去掉首尾静音并保留边界缓冲。失败时原样返回。"""
     try:
         samples, rate = _parse_wav_bytes(data)
         if len(samples) == 0:
             raise SpeechError("录音内容为空，请重新录制", 400)
-        samples = _resample(samples, rate, 16000)
-        duration_sec = len(samples) / 16000.0
+        # 云端 ASR 支持 8k~48k 采样率：手机/耳麦采集的高频辅音细节（如 s/sh/q/x）尽量保留，
+        # 统一重采样到 24k（12kHz 奈奎斯特频率），既保留高频细节又控制上传体积在接口上限内。
+        # 低采样率输入保持原采样率，低于 8k 的异常输入重采样到 16k。
+        if rate > 24000:
+            out_rate = 24000
+        elif rate < 8000:
+            out_rate = 16000
+        else:
+            out_rate = rate
+        samples = _resample(samples, rate, out_rate)
+        duration_sec = len(samples) / float(out_rate)
         if duration_sec > MAX_AUDIO_SECONDS + 1:
             raise SpeechError(f"录音过长（最长 {MAX_AUDIO_SECONDS} 秒），请分段录制", 400)
+
+        # 去直流 + 4 阶 70Hz 高通，滤掉低频嗡嗡声/50Hz 工频与桌面震动，保留人声主要频段
+        if len(samples) > 0:
+            samples = samples - float(np.mean(samples))
+            try:
+                nyquist = out_rate / 2.0
+                sos = butter(4, 70.0 / nyquist, btype="high", output="sos")
+                samples = sosfilt(sos, samples).astype(np.float32)
+            except Exception:  # noqa: BLE001
+                pass
 
         peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
         if peak < 0.004:
             raise SpeechError("没有检测到有效的语音，请靠近麦克风重试", 400)
         if peak < 0.85:
-            samples = samples * min(0.95 / peak, 8.0)
+            # 限制最大增益，避免把底噪一起放大成「沙沙声」干扰识别
+            samples = samples * min(0.95 / peak, 6.0)
 
-        # 去掉首尾静音，保留 120ms 缓冲，避免静音段诱发模型幻觉
-        hop = 160  # 10ms
-        frame = 320
+        # 去掉首尾静音: 阈值根据本底噪声自适应，保留 250ms 首尾缓冲，避免切掉轻声的字头/字尾
+        hop = max(1, out_rate // 100)  # 10ms
+        frame = hop * 2
         if len(samples) > frame * 4:
             abs_s = np.abs(samples)
             n_frames = len(samples) // hop
             energy = np.array([abs_s[i * hop : i * hop + frame].max() for i in range(n_frames)])
-            active = np.where(energy > 0.012)[0]
+            noise_floor = float(np.percentile(energy, 10)) if len(energy) else 0.0
+            loudest = float(np.max(energy)) if len(energy) else 0.0
+            # 阈值跟随本底噪声抬高（含随机噪声尖峰余量），但不超过最强语音帧的 40%
+            threshold = max(0.006, min(noise_floor * 4.5, max(0.006, loudest * 0.4)))
+            active = np.where(energy > threshold)[0]
             if len(active) > 0:
-                start = max(0, active[0] * hop - 1600)
-                end = min(len(samples), active[-1] * hop + frame + 1600)
-                if end - start >= 16000 * 0.2:
+                pad = int(0.25 * out_rate)  # 250ms
+                start = max(0, active[0] * hop - pad)
+                end = min(len(samples), active[-1] * hop + frame + pad)
+                if end - start >= int(out_rate * 0.2):
                     samples = samples[start:end]
+                    # 首尾 10ms 淡入淡出，避免静音裁剪处产生爆音
+                    fade = min(hop, len(samples) // 4)
+                    if fade > 0:
+                        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                        samples[:fade] *= ramp
+                        samples[-fade:] *= ramp[::-1]
+
+        # 首尾补一小段静音，让 ASR 在完整边界上建模，避免紧贴首尾的字被切边误识别
+        edge_silence = int(0.08 * out_rate)
+        if edge_silence > 0:
+            samples = np.concatenate([
+                np.zeros(edge_silence, dtype=np.float32),
+                samples.astype(np.float32),
+                np.zeros(edge_silence, dtype=np.float32),
+            ])
 
         pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(16000)
+            wf.setframerate(out_rate)
             wf.writeframes(pcm.tobytes())
-        return buf.getvalue(), len(pcm) / 16000.0
+        return buf.getvalue(), len(pcm) / float(out_rate)
     except SpeechError:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("WAV 预处理失败，使用原始音频: %s", exc)
         return data, 0.0
+
+
+def _ensure_16k_wav(wav_bytes: bytes) -> bytes:
+    """把归一化后的 WAV 转成 16k 单声道 PCM16，供本机 Whisper/CrispASR 引擎使用。"""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            channels = wf.getnchannels()
+            width = wf.getsampwidth()
+            rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if channels == 1 and width == 2 and rate == 16000:
+            return wav_bytes
+        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        samples = _resample(samples, rate, 16000)
+        pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+        return _pack_pcm16_wav(pcm, 16000)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("转换为 16k 音频失败，使用原始音频: %s", exc)
+        return wav_bytes
 
 
 def _convert_with_ffmpeg(data: bytes, suffix: str) -> bytes:
@@ -1017,12 +1264,46 @@ def _clean_text(text: str) -> str:
     for wrong, right in (
         ("轮波图", "轮播图"),
         ("轮拨图", "轮播图"),
+        ("轮播途径", "轮播图"),
         ("轮播途", "轮播图"),
         ("登陆", "登录"),
         ("导航蓝", "导航栏"),
+        ("导航兰", "导航栏"),
+        ("侧边兰", "侧边栏"),
+        ("测边栏", "侧边栏"),
         ("用不明", "用户名"),
+        ("用户明", "用户名"),
+        ("用户鸣", "用户名"),
+        ("按扭", "按钮"),
+        ("按牛", "按钮"),
+        ("输入筐", "输入框"),
+        ("搜索筐", "搜索框"),
+        ("下拉筐", "下拉框"),
+        ("收索框", "搜索框"),
+        ("收索", "搜索"),
+        ("谈窗", "弹窗"),
+        ("路游", "路由"),
+        ("路邮", "路由"),
+        ("组建库", "组件库"),
+        ("封装组建", "封装组件"),
+        ("自定义组建", "自定义组件"),
+        ("公共组建", "公共组件"),
+        ("通用组建", "通用组件"),
+        ("响应试", "响应式"),
+        ("深色模试", "深色模式"),
     ):
         text = text.replace(wrong, right)
+    # 常见英文技术术语的大小写 / 拆分误写归一化 (中英文紧邻时 \b 不生效, 用字母数字边界判断)
+    lb = r"(?<![A-Za-z0-9])"
+    rb = r"(?![A-Za-z0-9])"
+    text = re.sub(lb + r"(?:vue|view|viu|vu)\s*[3三]" + rb, "Vue3", text, flags=re.I)
+    text = re.sub(lb + r"type\s*script" + rb + "|" + lb + r"typescript" + rb, "TypeScript", text, flags=re.I)
+    text = re.sub(lb + r"java\s*script" + rb + "|" + lb + r"javascript" + rb, "JavaScript", text, flags=re.I)
+    text = re.sub(lb + r"tailwind\s*css" + rb + "|" + lb + r"tailwindcss" + rb + "|" + lb + r"tailwind" + rb, "Tailwind", text, flags=re.I)
+    text = re.sub(lb + r"element\s*plus" + rb, "Element Plus", text, flags=re.I)
+    text = re.sub(lb + r"element\s*ui" + rb, "Element UI", text, flags=re.I)
+    text = re.sub(lb + r"vue\s*router" + rb, "Vue Router", text, flags=re.I)
+    text = re.sub(lb + r"pinia" + rb, "Pinia", text, flags=re.I)
     # “密码框/密码疏雾框”等噪声误识别统一修正为“密码输入框”
     text = re.sub(r"密码(?:[\u4e00-\u9fa5]{1,2})?框", "密码输入框", text)
     # 中文内容：去汉字间多余空格，并将紧邻汉字的英文标点转为全角中文标点
@@ -1237,8 +1518,8 @@ def _run_crisp_transcribe(wav_bytes: bytes, lang: str, prompt: str, duration_sec
     }
 
 
-def transcribe_bytes(data: bytes, language: str = "auto", prompt: str = "") -> dict:
-    """语音识别：优先 DeepSeek ASR 云端大模型；异常时回退本机大模型（CrispASR Vulkan / faster-whisper）。"""
+def transcribe_bytes(data: bytes, language: str = "auto", prompt: str = "", context: str = "") -> dict:
+    """语音识别：优先 DeepSeek ASR 云端大模型（识别后带上下文纠错）；异常时回退本机大模型（CrispASR Vulkan / faster-whisper）。"""
     if not data:
         raise SpeechError("音频内容为空", 400)
     if len(data) > MAX_AUDIO_BYTES:
@@ -1250,31 +1531,35 @@ def transcribe_bytes(data: bytes, language: str = "auto", prompt: str = "") -> d
     is_wav = len(data) > 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
     if is_wav:
         wav_bytes, duration_sec = _normalize_audio(data)
+        # DeepSeek ASR 直接消费高采样率版本（最高 24k）；本机引擎统一降采样到 16k 作为兜底
+        local_wav_bytes = _ensure_16k_wav(wav_bytes)
     elif data[:4] == b"fLaC" or data[:3] == b"ID3" or data[:4] == b"OggS":
         wav_bytes, duration_sec = data, 0.0
+        local_wav_bytes = data
     else:
         wav_bytes = _convert_with_ffmpeg(data, ".webm")
         wav_bytes, duration_sec = _normalize_audio(wav_bytes)
+        local_wav_bytes = _ensure_16k_wav(wav_bytes)
 
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex
     wav_path = TMP_DIR / f"{job_id}.wav"
     out_base = TMP_DIR / job_id
     out_txt = out_base.with_suffix(".txt")
-    wav_path.write_bytes(wav_bytes)
+    wav_path.write_bytes(local_wav_bytes)
 
     try:
-        # 1) 主引擎：DeepSeek ASR 云端大模型（复用已配置的 DEEPSEEK_API_KEY，实测约 0.4~0.7 秒）
+        # 1) 主引擎：DeepSeek ASR 云端大模型（复用已配置的 DEEPSEEK_API_KEY，实测约 0.4~0.7 秒）+ 上下文纠错
         if _deepseek_asr_configured():
             try:
-                return _run_deepseek_transcribe(wav_bytes, lang, duration_sec)
+                return _run_deepseek_transcribe(wav_bytes, lang, duration_sec, context)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("DeepSeek ASR 转写失败，自动回退本机大模型引擎: %s", exc)
 
         # 2) 兜底 1：CrispASR Vulkan 常驻服务 + large-v3-turbo-q5_0 大模型（GPU，约 0.1~0.2s）
         if _ensure_crisp_running():
             try:
-                return _run_crisp_transcribe(wav_bytes, lang, prompt, duration_sec)
+                return _run_crisp_transcribe(local_wav_bytes, lang, prompt, duration_sec)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("CrispASR Vulkan 转写失败，回退 faster-whisper 大模型: %s", exc)
 
@@ -1283,7 +1568,7 @@ def transcribe_bytes(data: bytes, language: str = "auto", prompt: str = "") -> d
         if fw_model is not None:
             try:
                 large_result, _ = _run_faster_transcribe(
-                    fw_model, wav_path, lang, prompt, duration_sec, is_wav, wav_bytes,
+                    fw_model, wav_path, lang, prompt, duration_sec, is_wav, local_wav_bytes,
                     model_label=FASTER_MODEL_LABEL,
                     beam_size=5,
                 )
@@ -1297,7 +1582,7 @@ def transcribe_bytes(data: bytes, language: str = "auto", prompt: str = "") -> d
         if small_model is not None:
             try:
                 small_result, _ = _run_faster_transcribe(
-                    small_model, wav_path, lang, prompt, duration_sec, is_wav, wav_bytes,
+                    small_model, wav_path, lang, prompt, duration_sec, is_wav, local_wav_bytes,
                     model_label=FASTER_SMALL_LABEL,
                     beam_size=5,
                     hotwords=FASTER_ZH_HOTWORDS,
